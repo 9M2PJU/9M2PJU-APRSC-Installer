@@ -37,6 +37,7 @@ FROM debian:12-slim AS runtime
 # Runtime shared libraries aprsc links against.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libevent-2.1-7 \
+        libprotobuf-c1 \
         libssl3 \
         libcap2 \
         zlib1g \

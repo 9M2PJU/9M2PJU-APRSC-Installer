@@ -43,7 +43,7 @@ FROM ghcr.io/freebsd/freebsd-runtime:14.3 AS runtime
 
 # Runtime shared libraries aprsc links against on FreeBSD.
 RUN pkg install -y \
-        libevent2 openssl \
+        libevent2 openssl protobuf-c \
     && rm -rf /var/cache/pkg/*
 
 # Copy the built install tree.

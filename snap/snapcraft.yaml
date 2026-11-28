@@ -78,6 +78,7 @@ parts:
       - protobuf-c-compiler
     stage-packages:
       - libevent-2.1-7
+      - libprotobuf-c1
       - libssl3
       - libcap2
       - zlib1g
