@@ -111,7 +111,13 @@ protobuf-c toolchain:
 | tools/install.sh | per distro: apt/apk/snap deps, `protobuf-c` on Arch/FreeBSD/brew/port |
 | snap | build-packages |
 | release.yml .deb | `libprotobuf-c-dev` + `protobuf-c-compiler` |
-| release.yml .rpm | `protobuf-c-devel` + `protobuf-c` |
+| release.yml .rpm | `protobuf-c-devel`, with the CRB repo enabled on EL9 |
+
+On EL9 (AlmaLinux, Rocky) `protobuf-c-devel` and `protoc-c` are in the
+CodeReady Builder repository, not BaseOS/AppStream. EPEL does not carry them
+for el9 either. The workflow therefore enables CRB with
+`dnf config-manager --set-enabled crb` before installing, tolerating failure
+so the Fedora jobs (which have no crb repo) keep working.
 
 To enable IS2: drop `--disable-is2` from the path you use, keep the
 protobuf-c packages, rebuild, then configure `IS2Port`/`PeerGroupKey*`
