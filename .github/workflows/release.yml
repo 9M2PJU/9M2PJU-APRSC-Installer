@@ -135,6 +135,9 @@ jobs:
                     systemd rpm-build libevent-devel openssl-devel \
                     libcap-devel zlib-devel lksctp-tools-devel \
                     protobuf-c-devel protobuf-c"
+              # EL9 (AlmaLinux) ships no protobuf-c in its base repos, so pull
+              # in EPEL; on Fedora this is harmless and already available.
+              dnf install -y epel-release || true
               dnf install -y $PKGS
               # Generate the spec from the template, substituting @VERSION@.
               sed "s/@VERSION@/'"$VERSION"'/g" src/rpm/aprsc.spec.in > aprsc.spec
