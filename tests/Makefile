@@ -1,34 +1,42 @@
 
 # Makefile for running the test suite
 
-TEST_FILES = t/*.t
-LIGHT_TEST_IGNORE = t/64udp-load.t
-LIGHT_TEST_FILES = $(filter-out $(LIGHT_TEST_IGNORE), $(wildcard t/*.t))
+# The test suite, in go/, needs the aprsc binary built in ../src and "make
+# testinstall" done there, and the TLS test CA and certificates, which are
+# generated on the first run: the basic configuration has TLS listeners, and
+# aprsc does not start without their certificates. Set APRSC_BIN to test
+# another binary, for example one built with ./configure --disable-is2: the
+# IS2 tests are skipped without IS2. PARALLEL is how many tests run at a
+# time, each with a server of its own on ports of its own; PARALLEL=1 runs
+# them one at a time.
+GO=go
+PARALLEL=3
+GOTEST_FLAGS = -count=1 -timeout 20m -parallel $(PARALLEL)
 
-TEST_VERBOSE = 0
-INST_LIB = libperl
-INST_ARCHLIB = libperl
+test test-short test-race test-run: tls-testcert
 
-PERL=/usr/bin/perl
+# all the tests, including aggregator and live upgrade
+test:
+	cd go && $(GO) test $(GOTEST_FLAGS) ./...
 
-TESTID=`echo $$$$_$$RANDOM$$RANDOM$$RANDOM`
-TEST_SRCCALLS="XX7FIT-1,XX7FIT-2"
-TEST_IGATE="XX7IG"
+# skipping the heavy UDP load test
+test-short:
+	cd go && $(GO) test $(GOTEST_FLAGS) -short ./...
 
-test: tls-testcert
-	@rm -f logs/aprsc.log
-	PERL_DL_NONLAZY=1 $(PERL) "-MExtUtils::Command::MM" "-e" "test_harness($(TEST_VERBOSE), '$(INST_LIB)', '$(INST_ARCHLIB)')" $(TEST_FILES)
+# with the race detector, to check the test code itself
+test-race:
+	cd go && $(GO) test $(GOTEST_FLAGS) -race ./...
 
-travistest:
-	@rm -f logs/aprsc.log
-	PERL_DL_NONLAZY=1 $(PERL) "-MExtUtils::Command::MM" "-e" "test_harness($(TEST_VERBOSE), '$(INST_LIB)', '$(INST_ARCHLIB)')" $(LIGHT_TEST_FILES)
+# one test or a group, for example: make test-run T=TestDupecheck
+test-run:
+	cd go && $(GO) test $(GOTEST_FLAGS) -v -run '$(T)' ./...
 
-AGGREGATOR_FILES = aggregator/*.t
+# The performance scenarios in go/perf, which are not part of the test suite.
+# PERF_ARGS passes their flags, for example PERF_ARGS="-duration 10s -rate 500".
+perftest:
+	cd go && $(GO) test -tags perf -count=1 -timeout 30m -v ./perf/ -args $(PERF_ARGS)
 
-aggrtest:
-	@rm -f logs/aprsc.log
-	TEST_ID=$(TESTID) TEST_IGATE=$(TEST_IGATE) TEST_SRCCALLS=$(TEST_SRCCALLS) \
-	PERL_DL_NONLAZY=1 $(PERL) "-MExtUtils::Command::MM" "-e" "test_harness($(TEST_VERBOSE), '$(INST_LIB)', '$(INST_ARCHLIB)')" $(AGGREGATOR_FILES)
+.PHONY: test test-short test-race test-run perftest
 
 tls-testca: tls-testca/cacert.pem
 tls-testcert: tls-testca cfg-aprsc/tls1-cert.pem cfg-aprsc/tls-client-cert.pem

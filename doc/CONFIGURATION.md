@@ -129,9 +129,11 @@ Configuration file options in aprsc.conf
     If logging to a file (-o file), this option enables built-in log rotation.
     "LogRotate 10 5" keeps 5 old files of 10 megabytes each.
 
- *  MaxClients 500
+ *  MaxClients 1000
 
     Maximum clients logged in to the server (not counting peers or uplinks).
+    Defaults to 1000. Each listener also has a limit of its own, 500 unless
+    set with the maxclients option of the Listen directive.
     File descriptor limit must always be slightly larger than MaxClients
     (FileLimit >= MaxClients + 50 is a good figure), so that Uplink
     connections and access to local files work even when MaxClients is
@@ -187,11 +189,19 @@ The basic syntax is:
     IPv4 addresses).  On Linux and Solaris, just put "::" here and it will
     handle both IPv6 and IPv4 connections with a single configuration line! 
     On FreeBSD and Windows, separate IPv4 and IPv6 listeners are needed.
+    An SCTP listener takes a comma-separated list of addresses, such as
+    "192.0.2.1,2001:db8::1", and is then multi-homed on exactly those
+    addresses (see [SCTP](SCTP.html)). This is much better than two
+    separate IPv4 and IPv6 SCTP listeners: each of those gives a client
+    an association with one path only, and no failover between the
+    addresses. The addresses of a list must be specific ones, not
+    wildcards.
     
- *  port: the local TCP or UDP port to listen on. Must be larger than 1023.
-    aprsc drops root privileges quickly after startup (if it has them), and
-    cannot bind privileged ports. If you need to support a low port such as
-    23, see [TIPS](TIPS.html): "Providing access on low TCP ports"
+ *  port: the local TCP, SCTP or UDP port to listen on.  Must be larger than
+    1023.  aprsc drops root privileges quickly after startup (if it has
+    them), and cannot bind privileged ports.  If you need to support a low
+    port such as 23, see [TIPS](TIPS.html): "Providing access on low TCP
+    ports".  The same port number can be used on TCP and SCTP.
 
  *  options: one more of:
  
@@ -199,9 +209,12 @@ The basic syntax is:
       If you wish to specify multiple filters, put them in the same "string",
       separated by spaces. The filter option only works with the igate port
       type.
-    - maxclients 100 - limit clients connected on this port (defaults to 200)
+    - maxclients 100 - limit clients connected on this port (defaults to 500)
     - acl etc/client.acl - match client addresses against ACL
     - hidden - don't show the port in the status page
+    - noIS2upgrade - don't offer the in-band upgrade to the IS2 protocol
+      on this port (see [IS2UPGRADE](IS2UPGRADE.html)). Only servers built
+      with IS2 support offer it; it is accepted, and does nothing, on others.
 
 If you wish to provide UDP service for clients, set up a second listener on
 the same address, port and address family (IPv4/IPv6).
@@ -209,8 +222,8 @@ the same address, port and address family (IPv4/IPv6).
 Example of normal server ports for Linux, supporting both TCP and UDP,
 IPv4 and IPv6:
 
-    Listen "Full feed"                fullfeed  tcp ::  10152 hidden
-    Listen ""                         fullfeed  udp ::  10152 hidden
+    Listen "Full feed"                fullfeed  tcp ::  10152
+    Listen ""                         fullfeed  udp ::  10152
 
     Listen "Client-Defined Filters"   igate     tcp ::  14580
     Listen ""                         igate     udp ::  14580
@@ -255,6 +268,12 @@ directives, one with an IPv4 address and another with the IPv6 one.
     UplinkBind 127.0.0.1
     UplinkBind dead:beef::15:f00d
 
+An SCTP uplink with both an IPv4 and an IPv6 UplinkBind address is
+multi-homed on the two: the association has a path over each of them, and
+no other addresses of the server, whichever family the upstream server's
+address is of. See SCTP.md for the details of multi-homing. A TCP uplink
+uses the address of the family it connects with.
+
 
 ### HTTP server ###
 
@@ -289,6 +308,16 @@ multiple addresses or ports:
     HTTPUpload 10.73.88.99 8080
     HTTPUpload ::1 8080
     HTTPUpload f00d::beef:bac0:ca1f 8080
+
+The number of simultaneous HTTP connections, on all HTTP ports together, is
+limited, so that a flood of idle HTTP connections can not use up the file
+descriptors of the server and lock out APRS-IS clients. A connection over
+the limit is accepted and closed right away. The default limit is what is
+left of FileLimit above MaxClients and 200 spare descriptors, but at least
+a tenth of FileLimit or 100, whichever of those is smaller. It can be set
+with the HTTPMaxClients directive:
+
+    HTTPMaxClients 100
 
 
 ### HTTP status page ###

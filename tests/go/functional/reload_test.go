@@ -1,0 +1,306 @@
+package functional
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hessu/aprsc/tests/go/internal/harness"
+	"github.com/hessu/aprsc/tests/go/internal/isclient"
+)
+
+// Two reloads back to back, with traffic flowing: the second SIGUSR1 goes
+// out as soon as the first configuration has been read, while the accept and
+// http threads may still be applying it. Reading a configuration frees the
+// listener, peer and http configuration lists those threads walk, so the
+// main thread defers the second read until they have caught up. The uplink
+// thread takes its new configuration from where read_config() left it, and
+// a read while the previous one is still waiting there discards the new
+// uplink configuration, so the read is deferred for it too. Both reloads
+// must be read and applied, and the server must keep working.
+func TestReloadBackToBack(t *testing.T) {
+	harness.Parallel(t)
+	harness.RequireAprsc(t)
+
+	src, err := os.ReadFile(filepath.Join(harness.TestsDir(), "cfg-aprsc", "basic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := harness.Start(t, "basic")
+	client := isclient.Connect(t, harness.Addr(t, 55152), "N5CAL-1")
+	udp := isclient.ListenUDPPeer(t, harness.AddrOn(t, "127.0.0.1", 16405), harness.AddrOn(t, "127.0.0.1", 16404))
+
+	// packets both ways, from the client to the UDP peer and back, for the
+	// whole time; the readers drain what comes out
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := client.SendLine(fmt.Sprintf("N5CAL-1>APRS:>from the client %d", i)); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := udp.SendLine(fmt.Sprintf("P%d>APRS,qAR,PEER1:>from the peer %d", i%50, i)); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			client.ReadPacket(200 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			udp.ReadPacket(200 * time.Millisecond)
+		}
+	}()
+
+	const readOK = "New configuration read successfully"
+	const acceptOK = "Accept thread ready"
+	const httpOK = "HTTP thread ready"
+	reads, accepts, https := s.LogCount(readOK), s.LogCount(acceptOK), s.LogCount(httpOK)
+	if accepts != 1 || https != 1 {
+		t.Fatalf("the server started with %d %q and %d %q lines in its log, want 1 of each", accepts, acceptOK, https, httpOK)
+	}
+
+	const rounds = 4
+	for i := 0; i < rounds; i++ {
+		s.ReplaceConfig(string(src))
+		s.Signal(syscall.SIGUSR1)
+		s.WaitLog(readOK, reads+1, 10*time.Second)
+		// the previous configuration is being applied now
+		s.Signal(syscall.SIGUSR1)
+		s.WaitLog(readOK, reads+2, 10*time.Second)
+		reads += 2
+	}
+
+	// each configuration read was applied by both threads, and the uplink
+	// thread took each new uplink configuration
+	s.WaitLog(acceptOK, accepts+2*rounds, 10*time.Second)
+	s.WaitLog(httpOK, https+2*rounds, 10*time.Second)
+	if n := s.LogCount("New uplink config discarded"); n != 0 {
+		t.Errorf("the uplink configuration of a reload was discarded %d times", n)
+	}
+	t.Logf("%d reloads, deferred %d times", 2*rounds, s.LogCount("Reconfiguration deferred"))
+
+	close(stop)
+	wg.Wait()
+
+	// drain what the load left behind, and check that packets still go
+	// through both ways
+	for {
+		if _, err := client.ReadPacket(300 * time.Millisecond); err != nil {
+			break
+		}
+	}
+	for {
+		if _, err := udp.ReadPacket(300 * time.Millisecond); err != nil {
+			break
+		}
+	}
+	const fromClient = "SRC>DST,qAR,IGATE:from the client after the reloads"
+	isclient.TxRx(t, client, udp, fromClient, fromClient)
+	const fromPeer = "SRC>DST,qAR,IGATE:from the peer after the reloads"
+	isclient.TxRx(t, udp, client, fromPeer, fromPeer)
+
+	s.Stop()
+}
+
+// A reload which changes WorkerThreads makes the accept thread stop and
+// restart the uplink thread. The uplink thread takes a new configuration
+// within 200 ms of the read, so it has usually taken this one, and often
+// connected the uplink with it, before being stopped: uplink_stop() must
+// hand the configuration back for the restarted thread, with the links
+// marked as not connected, or the server runs without uplinks until the
+// next reload. The restarted thread connects the uplink on its first round,
+// and the uplink must carry packets.
+func TestReloadWorkerCount(t *testing.T) {
+	harness.Parallel(t)
+	harness.RequireAprsc(t)
+
+	src, err := os.ReadFile(filepath.Join(harness.TestsDir(), "cfg-aprsc", "basic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "\nWorkerThreads 3\n") {
+		t.Fatal("the basic configuration no longer says WorkerThreads 3")
+	}
+
+	fake := isclient.ListenFakeUpstream(t, harness.AddrOn(t, "127.0.0.1", 10153), "FAKEUP")
+	s := harness.Start(t, "basic")
+	client := isclient.Connect(t, harness.Addr(t, 55152), "N5CAL-1")
+	up := fake.Accept(t)
+	isclient.TxRx(t, up, client, "SRC>DST,qAR,IGATE:before the reloads", "SRC>DST,qAR,IGATE:before the reloads")
+
+	const picking = "Uplink: 1 uplinks configured, 0 are connected, need to pick new"
+	const stopped = "Uplink thread has terminated."
+
+	for i, workers := range []string{"WorkerThreads 4", "WorkerThreads 3"} {
+		reads := s.LogCount("New configuration read successfully")
+		s.ReplaceConfig(strings.Replace(string(src), "\nWorkerThreads 3\n", "\n"+workers+"\n", 1))
+		s.Signal(syscall.SIGUSR1)
+		s.WaitLog("New configuration read successfully", reads+1, 10*time.Second)
+		s.WaitLog(stopped, i+1, 10*time.Second)
+		// the restarted thread tries the uplink on its first round, right
+		// away. With the states of the handed-back links left as they
+		// were, it would find a connected uplink and skip a 4-second
+		// round, or never connect.
+		s.WaitLogAfter(stopped, i+1, picking, 2*time.Second)
+
+		// the server drops the old uplink, and possibly one it connected
+		// with the new configuration just before the thread was stopped;
+		// the one from the restarted thread stays up and carries packets
+		up = fake.AcceptLive(t, 500*time.Millisecond)
+		packet := fmt.Sprintf("SRC>DST,qAR,IGATE:after reload %d", i)
+		isclient.TxRx(t, up, client, packet, packet)
+	}
+
+	s.Stop()
+}
+
+// A UDP listener removed by a reload while TCP clients are connected on the
+// same port. Every TCP client holds a reference to the UDP socket of its
+// port, so the socket outlives its listener. A client which then logs in on
+// that port asking for a UDP feed must get its login reply without a UDP
+// feed, and the worker must keep running. The removed listener's port
+// accounter used to be freed while the UDP socket still pointed to it, new
+// clients still found the socket, and a worker locked the accounter's mutex
+// in freed memory when a client asked for UDP, and hung there (T2CSNGRAD,
+// 2026-10-31).
+func TestReloadRemovedUDPListener(t *testing.T) {
+	harness.Parallel(t)
+	harness.RequireAprsc(t)
+
+	src, err := os.ReadFile(filepath.Join(harness.TestsDir(), "cfg-aprsc", "basic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const udpListener = "Listen \"Full feed with, UDP\"   fullfeed    udp ::0      55152\n"
+	if !strings.Contains(string(src), udpListener) {
+		t.Fatalf("the basic configuration has no line %q", udpListener)
+	}
+
+	// Without the peer groups: a reload closes their listeners and opens
+	// them again, and the new port accounters would reuse the freed one.
+	cfg := regexp.MustCompile(`(?m)^PeerGroup .*\\\n(?:\t.*\\\n)*\t.*\n`).ReplaceAllString(string(src), "")
+	if strings.Contains(cfg, "PeerGroup") {
+		t.Fatalf("could not remove the PeerGroup lines of the basic configuration")
+	}
+
+	s := harness.StartText(t, "basic", cfg)
+	tx := isclient.Connect(t, harness.Addr(t, 55580), "N5CAL-1")
+	// a TCP client on the port keeps the UDP socket referenced
+	holder := isclient.Connect(t, harness.Addr(t, 55152), "N5CAL-2")
+
+	s.ReplaceConfig(strings.Replace(cfg, udpListener, "", 1))
+	s.Signal(syscall.SIGUSR1)
+	s.WaitLog("Accept thread ready", 2, 10*time.Second)
+	// the log names the protocol, which tells the UDP listener from the
+	// TCP one on the same address and port
+	removed := fmt.Sprintf("(udp [::]:%d) no longer in configuration", harness.Port(t, 55152))
+	if n := s.LogCount(removed); n != 1 {
+		t.Errorf("%d log lines %q, want 1", n, removed)
+	}
+
+	// enough logins to land on every worker
+	for i := 0; i < 6; i++ {
+		call := fmt.Sprintf("N5CAL-%d", 10+i)
+		login := fmt.Sprintf("user %s pass %s vers aprsc-gotest 1.0 UDP %d", call, isclient.Passcode(call), harness.Port(t, 51342))
+		reply, accepted := isclient.LoginReply(t, harness.Addr(t, 55152), login)
+		if !accepted {
+			t.Fatalf("login %d with a UDP port after the UDP listener was removed: reply %q, want a logresp", i, reply)
+		}
+		packet := fmt.Sprintf("SRC>DST,qAR,N5CAL-1:after the reload %d", i)
+		isclient.TxRx(t, tx, holder, packet, packet)
+	}
+
+	// the clients had no UDP feed: they are closed as TCP ones
+	s.WaitLog("(N5CAL-15) closed", 1, 5*time.Second)
+	if n := s.LogCount("Client TCP+UDP"); n != 0 {
+		t.Errorf("%d clients got a UDP feed from the removed UDP listener", n)
+	}
+
+	s.Stop()
+}
+
+// A reload which stops at an error in the configuration file, and the
+// next one, with the error fixed. The failed read used to leave what it had
+// parsed before the error, and the next read added to it: a Listen line
+// with a new port was there twice, and the port was bound twice, and a value
+// set only by the failed file was applied by the next one.
+func TestReloadAfterFailedRead(t *testing.T) {
+	harness.Parallel(t)
+	harness.RequireAprsc(t)
+
+	src, err := os.ReadFile(filepath.Join(harness.TestsDir(), "cfg-aprsc", "basic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const extra = "Listen \"Extra\" fullfeed tcp 0.0.0.0 56152\n"
+
+	s := harness.Start(t, "basic")
+	tx := isclient.Connect(t, harness.Addr(t, 55580), "N5CAL-1")
+
+	// the error is after the new listener and the fake version
+	s.ReplaceConfig(string(src) + "fake_version stale-1.0\n" + extra + "NoSuchDirective here\n")
+	s.Signal(syscall.SIGUSR1)
+	s.WaitLog("New configuration was not successfully read", 1, 10*time.Second)
+
+	s.ReplaceConfig(string(src) + extra)
+	s.Signal(syscall.SIGUSR1)
+	s.WaitLog("New configuration read successfully", 1, 10*time.Second)
+	s.WaitLog("Accept thread ready", 2, 10*time.Second)
+
+	bound := fmt.Sprintf("Binding listening TCP socket: 0.0.0.0:%d", harness.Port(t, 56152))
+	if n := s.LogCount(bound); n != 1 {
+		t.Errorf("%d log lines %q, want 1", n, bound)
+	}
+
+	rx := isclient.Connect(t, harness.Addr(t, 56152), "N5CAL-2")
+	isclient.TxRx(t, tx, rx, "SRC>DST,qAR,N5CAL-1:after the reloads", "SRC>DST,qAR,N5CAL-1:after the reloads")
+
+	lines := isclient.PreLogin(t, harness.Addr(t, 55152), "user N5CAL-3 pass -1 vers aprsc-gotest 1.0")
+	if len(lines) == 0 || strings.Contains(lines[0], "stale-1.0") {
+		t.Errorf("server banner after the reloads: %q, want one without the fake version of the failed read", lines)
+	}
+
+	s.Stop()
+}

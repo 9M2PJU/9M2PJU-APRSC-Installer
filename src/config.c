@@ -32,6 +32,7 @@
 #include "worker.h"
 #include "filter.h"
 #include "parse_qc.h"
+#include "aprsis2.h"
 #include "tls.h"
 
 char def_cfgfile[] = "aprsc.conf";
@@ -77,11 +78,16 @@ struct sockaddr_in6 uplink_bind_v6;
 socklen_t uplink_bind_v6_len = 0;
 
 struct uplink_config_t *uplink_config_install; /* uplink config waiting to be installed by uplink thread */
-int uplink_config_updated = 0;
+int config_generation; /* counts the configurations read: the http thread reports which one it has applied, the accept thread reports accept_reconfigure_generation */
 struct uplink_config_t *new_uplink_config; /* uplink config being generated from config file */
 
 struct peerip_config_t *peerip_config;
 struct peerip_config_t *new_peerip_config;
+
+struct peergroup_key_t *peergroup_key_config;
+struct peergroup_key_t *new_peergroup_key_config, *prev_peergroup_key_config;
+int peergroup_key_transmit;
+int new_peergroup_key_transmit;
 
 struct http_config_t *http_config = NULL;
 struct http_config_t *new_http_config = NULL;
@@ -115,17 +121,33 @@ int heard_list_storetime   =     3*60*60; /* how long to store "client X has hea
 int courtesy_list_storetime   =    30*60; /* how long to store "client X has been given MSG from station Y" information,
                                            * to support courtesy position transmission after text message routing */
 
-int pbuf_global_expiration       = 60;  /* 1 minute */ /* 10 sec for load testing */
-int pbuf_global_dupe_expiration  = 60;  /* 1 minute */ /* 10 sec for load testing */
+/* How long packets stay in the global queues after dupecheck. Workers
+ * drop anything older than 5 s as a hang, so retention beyond that is
+ * only a safety margin for the lock-free purger, which runs every 10 s.
+ * Memory use under a flood scales with this: about 570 B per packet
+ * per second of retention.
+ */
+int pbuf_global_expiration       = 20;
+int pbuf_global_dupe_expiration  = 20;
 
 int upstream_timeout      = 30;		/* after N seconds of no input from an upstream, disconnect */
 int client_timeout        = 48*60*60;	/* after N seconds of no input from a client, disconnect */
 int client_login_timeout  = 30;		/* after N seconds of no login command from a client, disconnect */
 
 int disallow_unverified   = 1;		/* disallow packets from unverified clients */
+#ifdef USE_IS2
+/* The Received entries of IS2 packets (doc/IS2RECEIVED.md). These are for
+ * aggregators and hubs, and are not documented for the operators of the
+ * other servers: an end system is expected to run with the defaults.
+ */
+int is2_received          = 1;		/* append a Received entry to the packets received */
+int is2_received_addr     = 1;		/* ... with the address of the client the packet came from */
+int is2_received_age_drop = 0;		/* drop IS2 packets with a received_time too far from our clock */
+#endif
 int quirks_mode           = 0;		/* enable quirks mode for all clients by default */
 
-int maxclients = 500;			/* maximum number of clients */
+int maxclients = 1000;			/* maximum number of clients */
+int http_maxclients = 0;		/* maximum number of HTTP connections, 0 for the default */
 
 /* These two are not currently used. The fixed defines are in worker.h,
  * OBUF_SIZE and IBUF_SIZE.
@@ -147,6 +169,8 @@ int do_httpupload(char *new, int argc, char **argv);
 int do_listen(struct listen_config_t **lq, int argc, char **argv);
 int do_interval(int *dest, int argc, char **argv);
 int do_peergroup(struct peerip_config_t **lq, int argc, char **argv);
+int do_peergroup_key(struct peergroup_key_t **lq, int argc, char **argv);
+int do_peergroup_key_transmit(struct peergroup_key_t **lq, int argc, char **argv);
 int do_uplink(struct uplink_config_t **lq, int argc, char **argv);
 int do_uplinkbind(void *new, int argc, char **argv);
 int do_logrotate(int *dest, int argc, char **argv);
@@ -178,13 +202,23 @@ static struct cfgcmd cfg_cmds[] = {
 	{ "httpstatus",		_CFUNC_ do_httpstatus,	&new_http_bind		},
 	{ "httpupload",		_CFUNC_ do_httpupload,	&new_http_bind_upload	},
 	{ "httpstatusoptions",	_CFUNC_ do_string,	&new_http_status_options	},
+	{ "httpmaxclients",	_CFUNC_ do_int,		&http_maxclients	},
 	{ "listen",		_CFUNC_ do_listen,	&listen_config_new	},
 	{ "uplinkbind",		_CFUNC_ do_uplinkbind,	NULL			},
 	{ "uplink",		_CFUNC_ do_uplink,	&new_uplink_config	},
 	{ "peergroup",		_CFUNC_ do_peergroup,	&new_peerip_config	},
+#ifdef USE_IS2
+	{ "peergroupkey",	_CFUNC_ do_peergroup_key,	&new_peergroup_key_config	},
+	{ "peergroupkeytransmit",	_CFUNC_ do_peergroup_key_transmit,	&new_peergroup_key_transmit	},
+#endif
 	{ "q_protocol_id",	_CFUNC_ do_char,	&q_protocol_id	},
 	{ "disallow_other_q_protocols",_CFUNC_ do_boolean,	&disallow_other_protocol_id	},
 	{ "disallow_unverified",_CFUNC_ do_boolean,	&disallow_unverified	},
+#ifdef USE_IS2
+	{ "is2received",	_CFUNC_ do_boolean,	&is2_received		},
+	{ "is2receivedaddr",	_CFUNC_ do_boolean,	&is2_received_addr	},
+	{ "is2receivedagedrop",	_CFUNC_ do_boolean,	&is2_received_age_drop	},
+#endif
 	{ "quirks_mode",	_CFUNC_ do_boolean,	&quirks_mode		},
 	{ "fake_version",	_CFUNC_ do_string,	&new_fake_version	},
 	{ "disallowlogincall",	_CFUNC_ do_string_array,	&new_disallow_login_glob	},
@@ -236,6 +270,9 @@ void sanitize_ascii_string(char *s)
  *	Free a listen config tree
  */
 
+static struct addrinfo *addrinfo_copy(const struct addrinfo *src);
+static void addrinfo_free(struct addrinfo *ai);
+
 void free_listen_config(struct listen_config_t **lc)
 {
 	struct listen_config_t *this;
@@ -250,7 +287,7 @@ void free_listen_config(struct listen_config_t **lc)
 		for (i = 0; i < (sizeof(this->filters)/sizeof(this->filters[0])); ++i)
 			if (this->filters[i])
 				hfree((void*)this->filters[i]);
-		freeaddrinfo(this->ai);
+		addrinfo_free(this->ai);
 		if (this->acl)
 			acl_free(this->acl);
 		if (this->keyfile)
@@ -307,6 +344,22 @@ void free_peerip_config(struct peerip_config_t **lc)
 		hfree((void*)this->host);
 		hfree((void*)this->serverid);
 		freeaddrinfo(this->ai);
+		hfree(this);
+	}
+}
+
+/*
+ *	Free a peergroup key config tree
+ */
+
+void free_peergroup_key_config(struct peergroup_key_t **kc)
+{
+	struct peergroup_key_t *this;
+
+	while (*kc) {
+		this = *kc;
+		*kc = this->next;
+		hfree((void*)this->key);
 		hfree(this);
 	}
 }
@@ -561,7 +614,8 @@ int do_peergroup(struct peerip_config_t **lq, int argc, char **argv)
 	li->portnum      = localport;
 	li->client_flags = 0;
 	li->clients_max  = 1;
-	li->ai = my_ai;
+	li->ai = addrinfo_copy(my_ai);
+	freeaddrinfo(my_ai);
 	li->acl = NULL;
 	li->next = NULL;
 	li->prevp = NULL;
@@ -628,7 +682,7 @@ int do_peergroup(struct peerip_config_t **lq, int argc, char **argv)
 		 * peer configs on all nodes.
 		 */
 		
-		if (ai_comp(ai, my_ai)) {
+		if (ai_comp(ai, li->ai)) {
 			//hlog(LOG_DEBUG, "PeerGroup: Ignoring %s - it's me, my local address", fullhost);
 			hfree(fullhost);
 			fullhost = NULL;
@@ -678,6 +732,59 @@ err:
 		freeaddrinfo(ai);
 		
 	return -2;
+}
+
+/*
+ *	Packet signature keys for IS2 peergroups
+ */
+
+int do_peergroup_key(struct peergroup_key_t **lq, int argc, char **argv)
+{
+	if (argc != 3)
+		return -1;
+
+	errno = 0;
+	int key_id = strtol(argv[1], NULL, 10);
+	if (errno != 0) {
+		hlog(LOG_ERR, "PeerGroupKey: Failed to parse key identier as an integer: %s", strerror(errno));
+		return -2;
+	}
+	if (key_id < 0 || key_id >= IS2_PEERGROUP_KEY_ID_NUM) {
+		hlog(LOG_ERR, "PeerGroupKey: Invalid key identifier value: %d - must be 0-%d", key_id, IS2_PEERGROUP_KEY_ID_NUM-1);
+		return -2;
+	}
+
+	struct peergroup_key_t *k = hmalloc(sizeof(*k));
+	k->key_id = key_id;
+	k->key = hstrdup(argv[2]);
+	
+	k->next = new_peergroup_key_config;
+	if (k->next)
+		k->next->prevp = &k->next;
+	new_peergroup_key_config = k;
+
+	return 0;
+}
+
+int do_peergroup_key_transmit(struct peergroup_key_t **lq, int argc, char **argv)
+{
+	if (argc != 2)
+		return -1;
+
+	errno = 0;
+	int key_id = strtol(argv[1], NULL, 10);
+	if (errno != 0) {
+		hlog(LOG_ERR, "PeerGroupKeTransmity: Failed to parse key identier as an integer: %s", strerror(errno));
+		return -2;
+	}
+	if (key_id < 0 || key_id >= IS2_PEERGROUP_KEY_ID_NUM) {
+		hlog(LOG_ERR, "PeerGroupKeyTransmit: Invalid key identifier value: %d - must be 0-%d", key_id, IS2_PEERGROUP_KEY_ID_NUM-1);
+		return -2;
+	}
+
+	new_peergroup_key_transmit = key_id;
+
+	return 0;
 }
 
 /*
@@ -770,7 +877,12 @@ int do_uplink(struct uplink_config_t **lq, int argc, char **argv)
 	l->state = UPLINK_ST_UNKNOWN;
 	
 	for (i = 6; i < argc; i++) {
-		if (strcasecmp(argv[i], "tlskey") == 0 || strcasecmp(argv[i], "sslkey") == 0) {
+#ifdef USE_IS2
+		if (strcasecmp(argv[i], "is2") == 0) {
+			l->client_flags |= CLFLAGS_IS2;
+		} else
+#endif
+		if (strcasecmp(argv[i], "tlskey") == 0|| strcasecmp(argv[i], "sslkey") == 0) {
 			if (config_uplink_tls(argv, argc, &i, "tlskey", (char **)&l->keyfile)) {
 				free_uplink_config(&l);
 				return -2;
@@ -836,7 +948,7 @@ int do_uplinkbind(void *new, int argc, char **argv)
 			return -2;
 		}
 		
-		/* we can only take one address per peer at this point, SCTP multihoming ignored */
+		/* one address per family: an SCTP uplink is multi-homed on the IPv4 and the IPv6 one */
 		d = 0;
 		for (a = ai; (a); a = a->ai_next, ++d);
 		if (d != 1) {
@@ -924,6 +1036,140 @@ int config_listen_tls(char **argv, int argc, int *i, const char *key, char **dst
 #endif
 }
 
+/*
+ *	Copy a getaddrinfo() result into a list of our own, and free such a
+ *	list. The lists of several names are chained together for a
+ *	multi-homed listener, and a chained list can not be given to
+ *	freeaddrinfo(): glibc allocates the nodes one by one, but musl
+ *	allocates a whole list in one piece and frees it by walking to its
+ *	last node, which with a chain is the node of another list. Every
+ *	listen config has such a copy, the UDP socket of a peer group too.
+ */
+
+static struct addrinfo *addrinfo_copy(const struct addrinfo *src)
+{
+	struct addrinfo *head = NULL, *tail = NULL, *a;
+
+	for (; (src); src = src->ai_next) {
+		a = hmalloc(sizeof(*a));
+		memset(a, 0, sizeof(*a));
+		a->ai_flags = src->ai_flags;
+		a->ai_family = src->ai_family;
+		a->ai_socktype = src->ai_socktype;
+		a->ai_protocol = src->ai_protocol;
+		a->ai_addrlen = src->ai_addrlen;
+		a->ai_addr = hmalloc(src->ai_addrlen);
+		memcpy(a->ai_addr, src->ai_addr, src->ai_addrlen);
+
+		if (tail)
+			tail->ai_next = a;
+		else
+			head = a;
+		tail = a;
+	}
+
+	return head;
+}
+
+static void addrinfo_free(struct addrinfo *ai)
+{
+	struct addrinfo *next;
+
+	for (; (ai); ai = next) {
+		next = ai->ai_next;
+		hfree(ai->ai_addr);
+		hfree(ai);
+	}
+}
+
+/*
+ *	Resolve the address of a Listen directive. For an SCTP listener it may
+ *	be a comma-separated list of addresses, which are all bound to the one
+ *	socket, so that the listener is multi-homed on them: each must then be
+ *	a single, non-wildcard address. One listener on both an IPv4 and an
+ *	IPv6 address is much better than two separate SCTP listeners, whose
+ *	associations have a single path each, with no failover.
+ *
+ *	The result is a list made by addrinfo_copy(), freed with addrinfo_free().
+ */
+
+static int listen_resolve_addrs(const char *hosts, const char *port, struct addrinfo *req, struct addrinfo **res, int multi_ok)
+{
+	struct addrinfo *ai, *a, *tail = NULL;
+	char *list, *h, *saveptr;
+	int i, n = 0;
+	
+	*res = NULL;
+	list = hstrdup(hosts);
+	
+	for (h = strtok_r(list, ",", &saveptr); (h); h = strtok_r(NULL, ",", &saveptr)) {
+		n++;
+		ai = NULL;
+		i = getaddrinfo(h, port, req, &ai);
+		if (i != 0) {
+			hlog(LOG_ERR, "Listen: address parse failure of '%s' '%s': %s", h, port, gai_strerror(i));
+			goto err;
+		}
+		
+		a = addrinfo_copy(ai);
+		freeaddrinfo(ai);
+		
+		if (!*res)
+			*res = a;
+		else
+			tail->ai_next = a;
+		for (tail = a; tail->ai_next; tail = tail->ai_next);
+	}
+	
+	if (n == 0) {
+		hlog(LOG_ERR, "Listen: no address given");
+		goto err;
+	}
+	
+	if (n == 1)
+		goto out;
+	
+	if (!multi_ok) {
+		hlog(LOG_ERR, "Listen: a list of addresses, '%s', is only supported on an SCTP listener", hosts);
+		goto err;
+	}
+	
+	for (a = *res, i = 0; (a); a = a->ai_next, i++) {
+		if (a->ai_family == AF_INET) {
+			if (((struct sockaddr_in *)a->ai_addr)->sin_addr.s_addr == INADDR_ANY) {
+				hlog(LOG_ERR, "Listen: a wildcard address can not be in the address list '%s'", hosts);
+				goto err;
+			}
+		} else if (a->ai_family == AF_INET6) {
+			if (IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *)a->ai_addr)->sin6_addr)) {
+				hlog(LOG_ERR, "Listen: a wildcard address can not be in the address list '%s'", hosts);
+				goto err;
+			}
+		}
+		for (ai = *res; ai != a; ai = ai->ai_next) {
+			if (ai->ai_family == a->ai_family && ai->ai_addrlen == a->ai_addrlen
+			    && memcmp(ai->ai_addr, a->ai_addr, a->ai_addrlen) == 0) {
+				hlog(LOG_ERR, "Listen: the address list '%s' has an address twice", hosts);
+				goto err;
+			}
+		}
+	}
+	if (i != n) {
+		hlog(LOG_ERR, "Listen: the address list '%s' has a name with more than one address - can only have one each", hosts);
+		goto err;
+	}
+	
+out:
+	hfree(list);
+	return 0;
+	
+err:
+	addrinfo_free(*res);
+	*res = NULL;
+	hfree(list);
+	return -1;
+}
+
 int do_listen(struct listen_config_t **lq, int argc, char **argv)
 {
 	int i, port;
@@ -931,7 +1177,7 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 	struct addrinfo req, *ai;
 	/* default parameters for a listener */
 	int clflags = CLFLAGS_INPORT;
-	int clients_max = 200;
+	int clients_max = 500;
 	char *proto;
 
 	memset(&req, 0, sizeof(req));
@@ -952,8 +1198,22 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 	  clflags |= CLFLAGS_IGATE;
 	} else if (strcasecmp(argv[2], "fullfeed") == 0) {
 	  clflags |= CLFLAGS_FULLFEED;
+#ifdef USE_IS2
+	} else if (strcasecmp(argv[2], "is2fullfeed") == 0) {
+	  clflags |= CLFLAGS_FULLFEED;
+	  clflags |= CLFLAGS_IS2;
+	} else if (strcasecmp(argv[2], "is2igate") == 0) {
+	  clflags |= CLFLAGS_USERFILTEROK;
+	  clflags |= CLFLAGS_IGATE;
+	  clflags |= CLFLAGS_IS2;
+#endif
 	} else if (strcasecmp(argv[2], "dupefeed") == 0) {
 	  clflags |= CLFLAGS_DUPEFEED;
+#ifdef USE_IS2
+	} else if (strcasecmp(argv[2], "is2dupefeed") == 0) {
+	  clflags |= CLFLAGS_DUPEFEED;
+	  clflags |= CLFLAGS_IS2;
+#endif
 	} else if (strcasecmp(argv[2], "clientonly") == 0) {
 	  clflags |= CLFLAGS_CLIENTONLY;
 	  clflags |= CLFLAGS_USERFILTEROK;
@@ -962,6 +1222,13 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 	  clflags |= CLFLAGS_CLIENTONLY;
 	  clflags |= CLFLAGS_UDPSUBMIT;
 	  clients_max = 1;
+#ifndef USE_IS2
+	} else if (strncasecmp(argv[2], "is2", 3) == 0) {
+	  /* an unknown port type is only logged below, and the listener would
+	   * silently come up as a plain one - refuse instead */
+	  hlog(LOG_ERR, "Listen: port type %s requires IS2, which is not enabled in this build", argv[2]);
+	  return -2;
+#endif
 	} else {
 	  hlog(LOG_ERR, "Listen: unknown port type: %s", argv[2]);
 	}
@@ -993,11 +1260,8 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 		return -2;
 	}
 
-	i = getaddrinfo(argv[4], argv[5], &req, &ai);
-	if (i != 0) {
-		hlog(LOG_ERR, "Listen: address parse failure of '%s' '%s': %s", argv[4], argv[5], gai_strerror(i));
+	if (listen_resolve_addrs(argv[4], argv[5], &req, &ai, (req.ai_protocol == IPPROTO_SCTP)))
 		return -2;
-	}
 	
 	l = hmalloc(sizeof(*l));
 	memset(l, 0, sizeof(*l));
@@ -1016,6 +1280,13 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 	for (i = 0; i < LISTEN_MAX_FILTERS; i++)
 		l->filters[i] = NULL;
 	
+#ifdef USE_IS2
+	/* plaintext client ports offer an in-band upgrade to IS2, unless
+	 * disabled with noIS2upgrade */
+	if (!(clflags & (CLFLAGS_IS2|CLFLAGS_UDPSUBMIT)) && req.ai_protocol != IPPROTO_UDP)
+		l->client_flags |= CLFLAGS_IS2_UPGRADE;
+#endif
+
 	/* parse rest of arguments */
 	i = 6;
 	while (i < argc) {
@@ -1092,6 +1363,10 @@ int do_listen(struct listen_config_t **lq, int argc, char **argv)
 		} else if (strcasecmp(argv[i], "hidden") == 0) {
 			/* Hide the listener from status view */
 			l->hidden = 1;
+		} else if (strcasecmp(argv[i], "noIS2upgrade") == 0) {
+			/* Do not offer an upgrade to IS2 to the plaintext clients.
+			 * Accepted without IS2 too, as there is nothing to disable. */
+			l->client_flags &= ~CLFLAGS_IS2_UPGRADE;
 		} else {
 			hlog(LOG_ERR, "Listen: Unknown argument '%s' for '%s'", argv[i], argv[1]);
 			free_listen_config(&l);
@@ -1250,6 +1525,45 @@ static int test_directory(const char *path)
 }
 
 /*
+ *	Discard the configuration a previous read left staged. A read which
+ *	stops at an error in the file leaves what it parsed before the
+ *	error. The next read would add its Listen, Uplink, PeerGroup and
+ *	other entries to those lists, and the values set by the failed file
+ *	would apply if the next file does not set them. A Listen line with a
+ *	new port would be listed twice, with different ids, and both would
+ *	be bound, as the listening sockets are opened with SO_REUSEPORT.
+ */
+
+static void discard_new_config(void)
+{
+	int i;
+	char **strings[] = { &new_rundir, &new_serverid, &new_passcode,
+		&new_myemail, &new_myadmin, &new_fake_version,
+		&new_http_bind, &new_http_bind_upload,
+		&new_http_status_options, NULL };
+	char ***arrays[] = { &new_disallow_srccall_glob,
+		&new_disallow_login_glob, &new_disallow_igate_glob, NULL };
+	
+	free_listen_config(&listen_config_new);
+	free_uplink_config(&new_uplink_config);
+	free_peerip_config(&new_peerip_config);
+	free_peergroup_key_config(&new_peergroup_key_config);
+	new_peergroup_key_transmit = 0;
+	free_http_config(&new_http_config);
+	
+	for (i = 0; (strings[i]); i++) {
+		hfree(*strings[i]);
+		*strings[i] = NULL;
+	}
+	
+	for (i = 0; (arrays[i]); i++) {
+		if (*arrays[i])
+			free_string_array(*arrays[i]);
+		*arrays[i] = NULL;
+	}
+}
+
+/*
  *	Read configuration files, should add checks for this program's
  *	specific needs and obvious misconfigurations!
  */
@@ -1258,6 +1572,9 @@ int read_config(void)
 {
 	int failed = 0;
 	char *s;
+	
+	/* start from nothing, whatever a failed read left */
+	discard_new_config();
 	
 	if (read_cfgfile(cfgfile, cfg_cmds))
 		return -1;
@@ -1452,6 +1769,11 @@ int read_config(void)
 		workers_configured = 32;
 	}
 	
+	if (http_maxclients < 0) {
+		hlog(LOG_WARNING, "Configured HTTPMaxClients %d is negative. Using the default.", http_maxclients);
+		http_maxclients = 0;
+	}
+	
 	if (!listen_config_new) {
 		hlog(LOG_ERR, "No Listen directives found in configuration.");
 		failed = 1;
@@ -1464,24 +1786,36 @@ int read_config(void)
 		listen_config_new = NULL;
 	}
 
-	/* put in the new aprsis-uplink  config */
+	/* put in the new aprsis-uplink config */
 	if (uplink_config_install) {
 		// too quick reconfig - uplink thread has not reconfigured yet
 		hlog(LOG_WARNING, "New uplink config discarded - too quick reload, Uplink thread has not reconfigured yet");
 		free_uplink_config(&new_uplink_config);
 	} else {
+		/* the uplink thread takes the config when it sees the pointer:
+		 * the config must be complete in memory before the pointer is */
+		__sync_synchronize();
 		uplink_config_install = new_uplink_config;
 		new_uplink_config = NULL;
-		__sync_synchronize();
-		uplink_config_updated = 1;
 	}
 
-	/* put in the new aprsis-peerip  config */
+	/* put in the new peergroup packet signing key config */
+	free_peergroup_key_config(&prev_peergroup_key_config);
+	prev_peergroup_key_config = peergroup_key_config;
+	peergroup_key_config = new_peergroup_key_config;
+	new_peergroup_key_config = NULL;
+	peergroup_key_transmit = new_peergroup_key_transmit;
+
+	/* put in the new peergroup config */
 	free_peerip_config(&peerip_config);
 	peerip_config = new_peerip_config;
 	if (peerip_config)
 		peerip_config->prevp = &peerip_config;
 	new_peerip_config = NULL;
+	
+	/* build the key table, and check that the transmit key is defined:
+	 * the check needs the new transmit key id and the new peer groups */
+	is2_corepeer_key_setup();
 	
 	/* put in new http config */
 	free_http_config(&http_config);
@@ -1539,7 +1873,10 @@ void free_config(void)
 		hfree(fake_version);
 	fake_version = NULL;
 	free_listen_config(&listen_config);
+	free_uplink_config(&uplink_config_install);
 	free_peerip_config(&peerip_config);
+	free_peergroup_key_config(&peergroup_key_config);
+	free_peergroup_key_config(&prev_peergroup_key_config);
 	free_http_config(&http_config);
 	if (disallow_srccall_glob) {
 		free_string_array(disallow_srccall_glob);

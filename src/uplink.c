@@ -41,9 +41,13 @@
 #include "worker.h"
 #include "login.h"
 #include "incoming.h"
+#include "parse_qc.h"
 #include "outgoing.h"
 #include "filter.h"
 #include "tls.h"
+#include "aprsis2.h"
+#include "sctp.h"
+
 
 int uplink_reconfiguring;
 int uplink_shutting_down;
@@ -155,12 +159,6 @@ void uplink_close(struct client_t *c, int errnum)
 
 	hlog(LOG_INFO, "%s: Uplink has been closed: %s", c->addr_rem, aprsc_strerror(errnum));
 
-	if ((rc = pthread_mutex_lock(& uplink_connects.mutex )))
-		hlog(LOG_ERR, "uplink_close: could not lock uplink_connects: %s", strerror(rc));
-	-- uplink_connects.gauge;
-	if ((rc = pthread_mutex_unlock(& uplink_connects.mutex )))
-		hlog(LOG_ERR, "uplink_close: could not unlock uplink_connects: %s", strerror(rc));
-	
 	if ((rc = pthread_mutex_lock(&uplink_client_mutex))) {
 		hlog(LOG_ERR, "uplink_close(): could not lock uplink_client_mutex: %s", strerror(rc));
 		return;
@@ -190,86 +188,25 @@ void uplink_close(struct client_t *c, int errnum)
 	return;
 }
 
-/*
- *	uplink_logresp_handler parses the "# logresp" string given by
- *	an upstream server after our "user" command has been sent.
- */
-
-int uplink_logresp_handler(struct worker_t *self, struct client_t *c, int l4proto, char *s, int len)
-{
-	int argc;
-	char *argv[256];
-	char *p;
-	
-	hlog_packet(LOG_INFO, s, len, "%s: Uplink server login response: ", c->addr_rem);
-	
-	/* parse to arguments */
-	/* make it null-terminated for our string processing */
-	char *e = s + len;
-	*e = 0;
-	if ((argc = parse_args_noshell(argv, s)) == 0 || *argv[0] != '#') {
-		hlog(LOG_ERR, "%s: Uplink's logresp message is not recognized: no # in beginning (protocol incompatibility)", c->addr_rem);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	if (argc < 6) {
-		hlog(LOG_ERR, "%s: Uplink's logresp message does not have enough arguments (protocol incompatibility)", c->addr_rem);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	if (strcmp(argv[1], "logresp") != 0) {
-		hlog(LOG_ERR, "%s: Uplink's logresp message does not say 'logresp' (protocol incompatibility)", c->addr_rem);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	if (strcmp(argv[2], serverid) != 0) {
-		hlog(LOG_ERR, "%s: Uplink's logresp message does not have my callsign '%s' on it (protocol incompatibility)", c->addr_rem, serverid);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	if (strcmp(argv[3], "verified,") != 0) {
-		hlog(LOG_ERR, "%s: Uplink's logresp message does not say I'm verified (wrong passcode in my configuration?)", c->addr_rem);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_NOT_VERIFIED);
-		return 0;
-	}
-	
-	if (strcmp(argv[4], "server") != 0) {
-		hlog(LOG_ERR, "%s: Uplink's logresp message does not contain 'server' (protocol incompatibility)", c->addr_rem);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	p = strchr(argv[5], ',');
-	if (p)
-		*p = 0;
-	
-	if (strlen(argv[5]) > CALLSIGNLEN_MAX) {
-		hlog(LOG_ERR, "%s: Uplink's server name is too long: '%s'", c->addr_rem, argv[5]);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	if (strcasecmp(argv[5], serverid) == 0) {
-		hlog(LOG_ERR, "%s: Uplink's server name is same as ours: '%s'", c->addr_rem, argv[5]);
-		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
-	}
-	
-	/* todo: validate server callsign with the q valid path algorithm */
-	
-	/* store the remote server's callsign as the "client username" */
-	strncpy(c->username, argv[5], sizeof(c->username));
-	c->username[sizeof(c->username)-1] = 0;
-	
-	/* uplink servers are always "validated" */
-	c->validated = VALIDATED_WEAK;
-	
-	/* check the server name against certificate */
 #ifdef USE_SSL
+int uplink_server_validate_cert(struct worker_t *self, struct client_t *c)
+{
+	if (c->ssl_con && c->ssl_con->validate) {
+		hlog(LOG_DEBUG, "%s/%s: Uplink: Validating TLS server cert against CA", c->addr_rem, c->username);
+		int ssl_res = ssl_validate_peer_cert_phase1(c);
+		
+		if (ssl_res != 0) {
+			hlog(LOG_WARNING, "%s/%s: TLS server cert validation failed: %s", c->addr_rem, c->username, ssl_strerror(ssl_res));
+			client_close(self, c, CLIERR_UPLINK_PEER_CERT_FAIL);
+			return 0;
+		}
+	}
+	
+	return 1;
+}
+
+int uplink_server_validate_cert_cn(struct worker_t *self, struct client_t *c)
+{
 	if (c->ssl_con && c->ssl_con->validate) {
 		hlog(LOG_DEBUG, "%s/%s: Uplink: Validating TLS server cert subject", c->addr_rem, c->username);
 		int ssl_res = ssl_validate_peer_cert_phase2(c);
@@ -282,6 +219,111 @@ int uplink_logresp_handler(struct worker_t *self, struct client_t *c, int l4prot
 		
 		c->validated = VALIDATED_STRONG;
 	}
+	
+	return 1;
+}
+
+#endif
+
+
+/*
+ *	uplink_logresp_handler parses the "# logresp" string given by
+ *	an upstream server after our "user" command has been sent.
+ */
+
+int uplink_logresp_handler(struct worker_t *self, struct client_t *c, int l4proto, char *s, int len)
+{
+	int argc;
+	char *argv[256];
+	char *p;
+	
+	/* make it null-terminated for our string processing */
+	char *e = s + len;
+	*e = 0;
+
+	/* Skip the other comment lines which may come before the logresp: the
+	 * server's keepalive beacon, if the login takes a while, or a line
+	 * after the banner announcing a capability. Anything else than a
+	 * comment is a protocol error.
+	 */
+	p = s;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p != '#') {
+		hlog_packet(LOG_ERR, s, len, "%s: Uplink's logresp message is not recognized: no # in beginning (protocol incompatibility): ", c->addr_rem);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (strncmp(p, "logresp", 7) != 0 || (p[7] != ' ' && p[7] != '\t' && p[7] != 0)) {
+		hlog_packet(LOG_DEBUG, s, len, "%s: Uplink server comment before login response, skipped: ", c->addr_rem);
+		return 0;
+	}
+
+	hlog_packet(LOG_INFO, s, len, "%s: Uplink server login response: ", c->addr_rem);
+
+	/* parse to arguments */
+	if ((argc = parse_args_noshell(argv, s)) < 6) {
+		hlog(LOG_ERR, "%s: Uplink's logresp message does not have enough arguments (protocol incompatibility)", c->addr_rem);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+
+	if (strcmp(argv[2], serverid) != 0) {
+		hlog(LOG_ERR, "%s: Uplink's logresp message does not have my callsign '%s' on it (protocol incompatibility)", c->addr_rem, serverid);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	
+	if (strcmp(argv[3], "verified,") != 0) {
+		hlog(LOG_ERR, "%s: Uplink's logresp message does not say I'm verified (wrong passcode in my configuration?)", c->addr_rem);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_NOT_VERIFIED);
+		return -1;
+	}
+	
+	if (strcmp(argv[4], "server") != 0) {
+		hlog(LOG_ERR, "%s: Uplink's logresp message does not contain 'server' (protocol incompatibility)", c->addr_rem);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	
+	p = strchr(argv[5], ',');
+	if (p)
+		*p = 0;
+	
+	if (strlen(argv[5]) > CALLSIGNLEN_MAX) {
+		hlog(LOG_ERR, "%s: Uplink's server name is too long: '%s'", c->addr_rem, argv[5]);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	
+	if (strcasecmp(argv[5], serverid) == 0) {
+		hlog(LOG_ERR, "%s: Uplink's server name is same as ours: '%s'", c->addr_rem, argv[5]);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	
+	/* the name goes in the q construct paths and the logs */
+	if (check_invalid_q_callsign(argv[5], strlen(argv[5])) != 0) {
+		hlog_packet(LOG_ERR, argv[5], strlen(argv[5]), "%s: Uplink's server name is not valid: ", c->addr_rem);
+		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
+		return -1;
+	}
+	
+	/* store the remote server's callsign as the "client username" */
+	strncpy(c->username, argv[5], sizeof(c->username));
+	c->username[sizeof(c->username)-1] = 0;
+	c->username_len = strlen(c->username);
+	
+	/* uplink servers are always "validated" */
+	c->validated = VALIDATED_WEAK;
+	
+	/* check the server name against certificate */
+#ifdef USE_SSL
+	if (!uplink_server_validate_cert_cn(self, c))
+		return -1;
 #endif
 	
 	hlog(LOG_INFO, "%s: Uplink logged in to server %s", c->addr_rem, c->username);
@@ -305,21 +347,13 @@ int uplink_login_handler(struct worker_t *self, struct client_t *c, int l4proto,
 	int rc;
 	int argc;
 	char *argv[256];
-
-	hlog_packet(LOG_INFO, s, len, "%s: Uplink server software: ", c->addr_rem);
 	
 #ifdef USE_SSL
-	if (c->ssl_con && c->ssl_con->validate) {
-		hlog(LOG_DEBUG, "%s/%s: Uplink: Validating TLS server cert against CA", c->addr_rem, c->username);
-		int ssl_res = ssl_validate_peer_cert_phase1(c);
-		
-		if (ssl_res != 0) {
-			hlog(LOG_WARNING, "%s/%s: TLS server cert validation failed: %s", c->addr_rem, c->username, ssl_strerror(ssl_res));
-			client_close(self, c, CLIERR_UPLINK_PEER_CERT_FAIL);
-			return 0;
-		}
-	}
+	if (!uplink_server_validate_cert(self, c))
+		return -1;
 #endif
+
+	hlog_packet(LOG_INFO, s, len, "%s: Uplink server software: ", c->addr_rem);
 	
 	/* parse to arguments */
 	/* make it null-terminated for our string processing */
@@ -328,7 +362,7 @@ int uplink_login_handler(struct worker_t *self, struct client_t *c, int l4proto,
 	if ((argc = parse_args_noshell(argv, s)) == 0 || *argv[0] != '#') {
 		hlog(LOG_ERR, "%s: Uplink's welcome message is not recognized: no # in beginning", c->addr_rem);
 		client_close(self, c, CLIERR_UPLINK_LOGIN_PROTO_ERR);
-		return 0;
+		return -1;
 	}
 	
 	if (argc >= 3) {
@@ -503,16 +537,6 @@ int make_uplink(struct uplink_config_t *l)
 		if (i == addrc)
 			i = 0;
 		
-		if ((fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol)) < 0) {
-			hlog(LOG_CRIT, "Uplink %s: socket(): %s\n", l->name, strerror(errno));
-			hfree(addr_s);
-			continue;
-		}
-		
-		arg = 1;
-		if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&arg, sizeof(arg)))
-			hlog(LOG_ERR, "Uplink %s: Failed to set SO_REUSEADDR on new socket: %s", l->name, strerror(errno));
-		
 		/* bind source address */
 		srcaddr_len = 0;
 		if (a->ai_family == AF_INET && uplink_bind_v4_len != 0) {
@@ -523,12 +547,59 @@ int make_uplink(struct uplink_config_t *l)
 			srcaddr_len = uplink_bind_v6_len;
 		}
 		
-		if (srcaddr_len) {
-			if (bind(fd, srcaddr, srcaddr_len)) {
-				char *s = strsockaddr(srcaddr, srcaddr_len);
-				hlog(LOG_ERR, "Uplink %s: Failed to bind source address '%s': %s", l->name, s, strerror(errno));
-				hfree(s);
-				goto connerr;
+		fd = -1;
+#ifdef USE_SCTP
+		if (a->ai_protocol == IPPROTO_SCTP) {
+			/* An SCTP uplink bound to both an IPv4 and an IPv6 address
+			 * is multi-homed on the two: the bind address of the other
+			 * family goes on the socket too.
+			 */
+			const struct sockaddr *addrs[2];
+			socklen_t lens[2];
+			int n = 0;
+			
+			if (srcaddr_len) {
+				addrs[n] = srcaddr;
+				lens[n++] = srcaddr_len;
+			}
+			if (uplink_bind_v4_len != 0 && uplink_bind_v6_len != 0) {
+				if (a->ai_family == AF_INET) {
+					addrs[n] = (struct sockaddr *)&uplink_bind_v6;
+					lens[n++] = uplink_bind_v6_len;
+				} else {
+					addrs[n] = (struct sockaddr *)&uplink_bind_v4;
+					lens[n++] = uplink_bind_v4_len;
+				}
+			}
+			
+			fd = sctp_socket_multihome(a->ai_family, addrs, lens, n, 0, "Uplink", l->name);
+			if (fd < 0) {
+				hfree(addr_s);
+				addr_s = NULL;
+				continue;
+			}
+		}
+#endif
+		
+		if (fd < 0) {
+			/* a TCP socket, bound to the source address of its family */
+			if ((fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol)) < 0) {
+				hlog(LOG_CRIT, "Uplink %s: socket(): %s\n", l->name, strerror(errno));
+				hfree(addr_s);
+				continue;
+			}
+			
+			arg = 1;
+			if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&arg, sizeof(arg)))
+				hlog(LOG_ERR, "Uplink %s: Failed to set SO_REUSEADDR on new socket: %s", l->name, strerror(errno));
+			
+			if (srcaddr_len) {
+				if (bind(fd, srcaddr, srcaddr_len)) {
+					char *s = strsockaddr(srcaddr, srcaddr_len);
+					hlog(LOG_ERR, "Uplink %s: Failed to bind source address '%s': %s", l->name, s, strerror(errno));
+					hfree(s);
+					goto connerr;
+				}
 			}
 		}
 		
@@ -617,7 +688,6 @@ connerr:
 	c->ai_protocol = req.ai_protocol;
 	c->state = CSTATE_INIT;
 	/* use the default login handler */
-	c->handler_line_in = &uplink_login_handler;
 	c->flags    = l->client_flags;
 	c->keepalive = tick;
 	c->last_read = tick;
@@ -625,6 +695,11 @@ connerr:
 	strncpy(c->username, l->name, sizeof(c->username));
 	c->username[sizeof(c->username)-1] = 0;
 	c->username_len = strlen(c->username);
+	
+	if (c->flags & CLFLAGS_IS2)
+		c->is2_input_handler = &is2_input_handler_uplink_wait_signature;
+	else
+		c->handler_line_in = &uplink_login_handler;
 
 	/* These peer/sock name calls can not fail -- or the socket closed
 	   on us in which case it gets abandoned a bit further below. */
@@ -693,29 +768,39 @@ connerr:
 	}
 #endif
 	
-	/* Push it on the first worker, which ever it is..
+	/* Account the connection in the uplink accounter only: an uplink is
+	 * not an inbound connection, and does not count against MaxClients.
+	 * client_close() drops it from the accounter again.
+	 */
+	c->portaccount = & uplink_connects; /* calculate traffic bytes/packets */
+	port_accounter_add(c->portaccount);
+	
+	/* Push it on the first worker, which ever it is. The worker owns the
+	 * client from here on, and may close and free it at any time, so
+	 * this has to be the last thing done with it.
 	 */
 	
 	if (pass_client_to_worker(worker_threads, c))
 		goto err;
-
-	if ((i = pthread_mutex_lock(& uplink_connects.mutex )))
-		hlog(LOG_ERR, "make_uplink: could not lock uplink_connects: %s", strerror(i));
-	++ uplink_connects.gauge;
-	++ uplink_connects.counter;
-	++ uplink_connects.refcount;  /* <-- that does not get decremented at any time..  */
-	if ((i = pthread_mutex_unlock(& uplink_connects.mutex )))
-		hlog(LOG_ERR, "make_uplink: could not unlock uplink_connects: %s", strerror(i));
-	
-	c->portaccount = & uplink_connects; /* calculate traffic bytes/packets */
 	
 	return 0;
 	
 err:
+	if (c->portaccount) /* accounted above, but never handed to a worker */
+		port_accounter_drop(c->portaccount);
 	client_free(c);
-	if (uc)
+	if (uc) {
+		/* uplink_close() walks uplink_clients from a worker thread
+		 * under uplink_client_mutex: unlink under it too. */
+		rc = pthread_mutex_lock(&uplink_client_mutex);
+		if (rc)
+			hlog(LOG_ERR, "make_uplink(): could not lock uplink_client_mutex: %s", strerror(rc));
 		uplink_client_free(uc);
+		if (!rc && (rc = pthread_mutex_unlock(&uplink_client_mutex)))
+			hlog(LOG_ERR, "make_uplink(): could not unlock uplink_client_mutex: %s", strerror(rc));
+	}
 	l->state = UPLINK_ST_NOT_LINKED;
+	l->client_ptr = NULL; /* the client is freed above */
 	if (addr_s)
 		hfree(addr_s);
 	return -1;
@@ -752,19 +837,40 @@ void uplink_thread(void *asdf)
 	
 	uplink_reconfiguring = 1;
 	while (!uplink_shutting_down) {
-		if (uplink_reconfiguring || uplink_config_updated) {
+		if (uplink_reconfiguring || uplink_config_install) {
 			hlog(LOG_INFO, "Uplink thread applying new configuration...");
-			__sync_synchronize();
 			uplink_reconfiguring = 0;
 			close_uplinkers();
 			
+			/* uplink_close() walks uplink_config from a worker thread
+			 * under uplink_client_mutex when an uplink socket closes:
+			 * replace the list under the same mutex, or the worker
+			 * may walk a list being freed. Lock before taking the
+			 * new configuration, so that a failed lock leaves it
+			 * installed for the next round to take.
+			 */
+			if ((rc = pthread_mutex_lock(&uplink_client_mutex))) {
+				hlog(LOG_ERR, "uplink_thread: could not lock uplink_client_mutex: %s", strerror(rc));
+				uplink_reconfiguring = 1;
+				poll(NULL, 0, 1000);
+				continue;
+			}
+			
+			/* Take the new configuration with an atomic swap: the
+			 * main thread installs the next one as soon as it sees
+			 * this one gone, and a flag cleared after the take could
+			 * hide that one until the next reload. The pointer
+			 * itself tells when there is a configuration to take.
+			 */
+			struct uplink_config_t *new_config = __sync_lock_test_and_set(&uplink_config_install, NULL);
+			__sync_synchronize();
+			
 			free_uplink_config(&uplink_config);
-			uplink_config = uplink_config_install;
-			uplink_config_install = NULL;
+			uplink_config = new_config;
 			if (uplink_config)
 				uplink_config->prevp = &uplink_config;
-			
-			uplink_config_updated = 0;
+			if ((rc = pthread_mutex_unlock(&uplink_client_mutex)))
+				hlog(LOG_ERR, "uplink_thread: could not unlock uplink_client_mutex: %s", strerror(rc));
 			
 			hlog(LOG_INFO, "Uplink thread configured.");
 		}
@@ -773,7 +879,7 @@ void uplink_thread(void *asdf)
 		if (uplink_shutting_down || uplink_reconfiguring)
 			continue;
 		
-		if (uplink_config_updated) {
+		if (uplink_config_install) {
 			uplink_reconfiguring = 1;
 			continue;
 		}
@@ -836,8 +942,9 @@ void uplink_thread(void *asdf)
 		if (uplink_shutting_down)
 			break;
 
-		/* sleep for 4 seconds between successful rounds */
-		for (rc = 0; (!uplink_shutting_down) && rc < 4000/200; rc++)
+		/* sleep for 4 seconds between successful rounds, unless a new
+		 * configuration arrives */
+		for (rc = 0; (!uplink_shutting_down) && (!uplink_config_install) && rc < 4000/200; rc++)
 			if (poll(NULL, 0, 200) == -1 && errno != EINTR)
 				hlog(LOG_WARNING, "uplink: poll sleep failed: %s", strerror(errno));
 	}
@@ -892,7 +999,27 @@ void uplink_stop(void)
 	while (uplink_clients)
 		uplink_client_free(uplink_clients);
 	
-	free_uplink_config(&uplink_config);
+	/* The thread is restarted when the number of workers changes. It may
+	 * have taken the new uplink configuration already: hand it back for
+	 * the next thread to take, unless a newer one is waiting there.
+	 * The uplink sockets have been shut down and the uplink_clients
+	 * freed above, so the links are not connected any more. The worker
+	 * closing a socket resets its state through uplink_close(), but it
+	 * only finds the link in uplink_config, and the handed-back config
+	 * is not there until the next thread has taken it. Reset the states
+	 * here, or the next thread may think it has a connected uplink.
+	 */
+	if (uplink_config_install) {
+		free_uplink_config(&uplink_config);
+	} else {
+		struct uplink_config_t *l;
+		for (l = uplink_config; (l); l = l->next) {
+			l->state = UPLINK_ST_NOT_LINKED;
+			l->client_ptr = NULL;
+		}
+		uplink_config_install = uplink_config;
+		uplink_config = NULL;
+	}
 	
 	if ((e = pthread_mutex_unlock(&uplink_client_mutex))) {
 		hlog( LOG_ERR, "uplink_stop(): could not unlock uplink_client_mutex: %s", strerror(e) );

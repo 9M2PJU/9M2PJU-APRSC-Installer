@@ -32,9 +32,11 @@
 #include "filter.h"
 #include "incoming.h"
 #include "accept.h"
+#include "aprsis2.h"
 #include "cJSON.h"
 #include "counterdata.h"
 #include "client_heard.h"
+#include "http.h"
 
 time_t startup_tick, startup_time;
 
@@ -250,6 +252,13 @@ char *status_json_string(int no_cache, int periodical)
 	char q_protocol_id_s[2] = { q_protocol_id, 0 };
 	cJSON_AddStringToObject(server, "q_protocol_id", q_protocol_id_s);
 	cJSON_AddNumberToObject(server, "disallow_other_q_protocols", disallow_other_protocol_id);
+	/* IS2 support in this build; the listeners which accept IS2 clients
+	 * have their own is2 flag */
+#ifdef USE_IS2
+	cJSON_AddTrueToObject(server, "is2");
+#else
+	cJSON_AddFalseToObject(server, "is2");
+#endif
 	
 	status_uname(server);
 	cJSON_AddItemToObject(root, "server", server);
@@ -378,12 +387,21 @@ char *status_json_string(int no_cache, int periodical)
 	cJSON_AddNumberToObject(historydb, "keymatches", historydb_keymatches);
 	cJSON_AddNumberToObject(historydb, "noposcount", historydb_noposcount);
 	cJSON_AddNumberToObject(historydb, "cleaned", historydb_cleanup_cleaned);
+	cJSON_AddNumberToObject(historydb, "storetime", historydb_storetime());
 	cJSON_AddItemToObject(root, "historydb", historydb);
 	
 	cJSON *dupecheck = cJSON_CreateObject();
 	cJSON_AddNumberToObject(dupecheck, "dupes_dropped", dupecheck_dupecount);
 	cJSON_AddNumberToObject(dupecheck, "uniques_out", dupecheck_outcount);
 	cJSON_AddItemToObject(root, "dupecheck", dupecheck);
+	
+	cJSON *http = cJSON_CreateObject();
+	cJSON_AddNumberToObject(http, "clients", http_clients);
+	cJSON_AddNumberToObject(http, "clients_max", http_clients_max);
+	cJSON_AddNumberToObject(http, "connections", http_connections);
+	cJSON_AddNumberToObject(http, "connections_rejected", http_connections_rejected);
+	cJSON_AddNumberToObject(http, "requests", http_requests);
+	cJSON_AddItemToObject(root, "http", http);
 	
 	cJSON *dupe_vars = cJSON_CreateObject();
 	cJSON_AddNumberToObject(dupe_vars, "exact", dupecheck_dupetypes[0]);
@@ -440,6 +458,9 @@ char *status_json_string(int no_cache, int periodical)
 	cJSON_AddNumberToObject(json_totals, "udp_bytes_tx_rate", cdata_get_last_value("totals.udp_bytes_tx") / CDATA_INTERVAL);
 	cJSON_AddNumberToObject(json_totals, "bytes_rx_rate", (cdata_get_last_value("totals.tcp_bytes_rx") + cdata_get_last_value("totals.udp_bytes_rx")) / CDATA_INTERVAL);
 	cJSON_AddNumberToObject(json_totals, "bytes_tx_rate", (cdata_get_last_value("totals.tcp_bytes_tx") + cdata_get_last_value("totals.udp_bytes_tx")) / CDATA_INTERVAL);
+#ifdef USE_IS2
+	is2_received_status(json_totals);
+#endif
 	
 	cJSON *json_rx_errs = cJSON_CreateStringArray(inerr_labels, INERR_BUCKETS);
 	cJSON_AddItemToObject(root, "rx_errs", json_rx_errs);
@@ -511,7 +532,7 @@ int json_write_file(char *basename, const char *s)
 	/* check if we're having I/O delays */
 	time(&end_t);
 	if (end_t - start_t > 2) {
-		hlog(LOG_ERR, "json file update took %ld seconds", end_t - start_t);
+		hlog(LOG_ERR, "json file update took %ld seconds", (long)(end_t - start_t));
 	}
 	
 	return 0;
@@ -593,7 +614,7 @@ int status_dump_file(void)
 	/* check if we're having delays */
 	time(&end_t);
 	if (end_t - start_t > 2) {
-		hlog(LOG_ERR, "status counters update took %ld seconds", end_t - start_t);
+		hlog(LOG_ERR, "status counters update took %ld seconds", (long)(end_t - start_t));
 	}
 	
 	return 0;

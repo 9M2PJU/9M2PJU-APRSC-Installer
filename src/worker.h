@@ -28,11 +28,13 @@
 #include <stdio.h>
 #include <stdarg.h>
 
+#include "hlog.h"
 #include "xpoll.h"
 #include "rwlock.h"
 #include "cJSON.h"
 #include "errno_aprsc.h"
 #include "tls.h"
+#include "aprsis2.pb-c.h"
 
 extern time_t now;	/* current wallclock time */
 extern time_t tick;	/* clocktick - monotonously increasing for timers, not affected by NTP et al */
@@ -96,6 +98,21 @@ extern pthread_attr_t pthr_attrs;  /* used to setup new threads */
 
 struct client_t; /* forward declarator */
 
+/* IS2: a Received entry of a packet: a server which received the packet,
+ * and who it received it from (the IS2Received message of aprsis2.proto).
+ * A packet carries the newest IS2_RECEIVED_MAX of them.
+ */
+#define IS2_RECEIVED_MAX 5
+#define IS2_RECEIVED_ID_LEN CALLSIGNLEN_MAX /* server_id and username, without the NUL */
+#define IS2_RECEIVED_ADDR_MAX 16 /* IPv6 */
+struct is2_received_t {
+	char server_id[IS2_RECEIVED_ID_LEN+1];
+	char username[IS2_RECEIVED_ID_LEN+1];
+	uint8_t verified; /* VerificationStatus */
+	uint8_t addr_len; /* 0: not recorded, 4: IPv4, 16: IPv6 */
+	uint8_t addr[IS2_RECEIVED_ADDR_MAX];
+};
+
 struct pbuf_t {
 	struct pbuf_t *next;
 	struct client_t *origin;
@@ -142,7 +159,17 @@ struct pbuf_t {
 	char symbol[3]; /* 2(+1) chars of symbol, if any, NUL for not found */
 	char is_free;   /* 1: in global free list, 0: not in global free list */
 
-	char data[1];	/* contains the whole packet, including CRLF, ready to transmit */
+	Aprsis2__ISPacket is2packet;
+#ifdef USE_IS2
+	/* The Received entries of the packet, oldest first. They are
+	 * serialized from here when the packet is sent to an IS2 link:
+	 * is2packet.received is not set in the pbuf.
+	 */
+	int received_n;
+	struct is2_received_t received[IS2_RECEIVED_MAX];
+#endif
+
+	char data[];	/* contains the whole packet, including CRLF, ready to transmit */
 };
 
 /* global packet buffer */
@@ -187,7 +214,12 @@ struct client_heard_t {
 
 #define WBUF_ADJUSTER 0   /* Client WBUF adjustment can be usefull -- but code is infant.. */
 
-/* error codes for incoming packet drop reasons */
+/* error codes for incoming packet drop reasons
+ *
+ * When adding one, also update INERR_MIN below, add the label to
+ * inerr_labels[] in incoming.c, and add the RXERR_<label> description
+ * strings to web/aprsc.js and every web/strings-*.json file.
+ */
 #define INERR_UNKNOWN			0
 #define INERR_NO_COLON			-1	/* no : in packet */
 #define INERR_NO_DST			-2	/* no > in packet to mark beginning of dstcall */
@@ -225,8 +257,12 @@ struct client_heard_t {
 #define INERR_DIS_DX			-34
 #define INERR_DIS_MSG_DST		-35
 #define INERR_DIS_IGATECALL		-36
+#define INERR_INV_CRLF			-37	/* CR or LF inside the packet (IS2) */
+#define INERR_IS2_TOO_OLD		-38	/* IS2 received_time too far in the past */
+#define INERR_IS2_TOO_NEW		-39	/* IS2 received_time too far in the future */
+#define INERR_Q_QAC_PATH_NOT_TCPIP	-40	/* qAC with a path other than TCPIP* before it */
 
-#define INERR_MIN			-36	/* MINIMUM VALUE FOR INERR, GROW WHEN NEEDED! */
+#define INERR_MIN			-40	/* MINIMUM VALUE FOR INERR, GROW WHEN NEEDED! */
 /* WHEN ADDING STUFF HERE, REMEMBER TO UPDATE inerr_labels IN incoming.c. Thanks! */
 #define INERR_BUCKETS			(INERR_MIN*-1 + 1)
 
@@ -242,6 +278,8 @@ struct portaccount_t {		/* Port accounter tracks port usage, and traffic
 	long long  rxpackets, txpackets;
 	long long  rxdrops,   rxdupes;
 	long long  rxerrs[INERR_BUCKETS];
+
+	long long  is2_rx_frames, is2_lost_frames, is2_rejected_frames;
 
 	/* record usage references */
 	int	refcount;	/* listener = 1, clients ++ */
@@ -280,6 +318,25 @@ struct client_udp_t {			/* UDP services can be available at multiple
 #define IBUF_SIZE  8000
 #endif
 
+#define APRSIS2_OBUF_PACKETS 20
+#define APRSIS2_OBUF_MAX_LENGTH 1200  /* max total length of encoded ISPacket elements in IS2 obuf */
+/* max length of a single encoded ISPacket element: the packet, the rx
+ * metadata, received_time, and the Received entries at 56 bytes each */
+#define APRSIS2_ENC_MAX (PACKETLEN_MAX + 80 + IS2_RECEIVED_MAX * 56)
+
+/* Frame loss tracking of an IS2 UDP peer link, see is2_corepeer_seq_monitor() */
+#define IS2_COREPEER_SEQ_WINDOW 64 /* frames: a frame still missing this many frames behind the newest one is lost ... */
+#define IS2_COREPEER_SEQ_TIMEOUT 10 /* seconds: ... or when nothing newer has arrived for this long */
+#define IS2_COREPEER_SEQ_RESTART_RUN 4 /* frames in sequence from near zero, duplicates of the window or far behind it: the peer restarted its numbering */
+#define IS2_COREPEER_SEQ_RESTART_FAR IS2_COREPEER_SEQ_WINDOW /* frames in sequence far behind the newest: a restart whose first frames were missed */
+#define IS2_COREPEER_LOSS_SAMPLES 5 /* one-minute snapshots of the frame counters kept for the short-term loss figure */
+
+struct is2_loss_sample_t {
+	long long rx;   /* is2_rx_frames of the link at the time */
+	long long lost; /* is2_lost_frames */
+	time_t tick;
+};
+
 struct client_t {
 	struct client_t *next;
 	struct client_t **prevp;
@@ -307,7 +364,19 @@ struct client_t {
 	time_t last_read;   /* Time of last read - not necessarily last packet... */
 	time_t keepalive;   /* Time of next keepalive chime */
 	time_t cleanup;     /* Time of next cleanup */
-
+	time_t sctp_dry_wait_tick; /* When the wait for the SCTP login acknowledgement started */
+	time_t next_is2_peer_offer;
+	time_t next_is2_peer_interval;
+	
+#define IS2_PING_WINDOW 15 /* rtt samples kept for the average and max: 5 minutes at the 20 s keepalive interval */
+	unsigned int ping_request_id; /* The req id of the last outgoing IS2 ping */
+	time_t ping_timeout; /* When the last IS2 ping times out */
+	time_t ping_reply_tick; /* When the last IS2 ping reply arrived, or an UDP peer link was upgraded to IS2 */
+	float  ping_rtt[IS2_PING_WINDOW]; /* The rtt of the last IS2 pings, seconds, a ring */
+	time_t ping_rtt_tick[IS2_PING_WINDOW]; /* When each of the samples was taken, tick */
+	int    ping_rtt_n;  /* Number of samples in the ring, up to IS2_PING_WINDOW */
+	int    ping_rtt_i;  /* The slot of the ring the next sample goes to */
+	
 	struct xpoll_fd_t *xfd; /* poll()/select() structure as defined in xpoll.h */
 	
 #ifdef USE_SSL
@@ -329,6 +398,12 @@ struct client_t {
 	int   obuf_start;     /* where data in buffer starts */
 	int   obuf_end;       /* where data in buffer ends */
 	int   obuf_flushsize; /* how much data in buf before forced write() at adding ? */
+	int   obuf_blocked;   /* TCP: the socket did not take all of obuf, waiting for it to poll writable */
+	int   closing;        /* client_close() is at work on the client */
+	/* linkage in worker_t.flush_pending: the clients with output to
+	 * send at the end of the worker's round */
+	struct client_t *flush_pending_next;
+	struct client_t **flush_pending_prevp;
 	int   obuf_writes;    /* how many times (since last check) the socket has been written ? */
 	int   obuf_wtime;     /* when was last write? */
 #if WBUF_ADJUSTER
@@ -347,6 +422,8 @@ struct client_t {
 #define CLFLAGS_CLIENTONLY     0x800 /* Client connected on client-only port */
 #define CLFLAGS_IGATE          0x1000 /* Igate port */
 #define CLFLAGS_UPLINKMULTI    0x2000 /* Allow multiple parallel outgoing connections */
+#define CLFLAGS_IS2            0x4000 /* IS2 Protocol Buffers */
+#define CLFLAGS_IS2_UPGRADE    0x8000 /* Plaintext port, may be upgraded to IS2 in-band */
 
 #define VALIDATED_WEAK         1 /* client validated with passcode */
 #define VALIDATED_STRONG       3 /* client validated with SSL certificate */
@@ -360,11 +437,16 @@ struct client_t {
 	char  quirks_mode;  /* is this a known buggy-and-unmaintained application on our blacklist */
 	char  no_tx;        /* is the TX igate implementation broken and on our blacklist */
 	char  loc_known;    /* have we received a position packet from this client */
+	char  corepeer_is2; /* is the core peer in IS2 mode currently */
+	char  sctp_dry_wait; /* logged in on SCTP, waiting for the peer to acknowledge the login before sending data */
+	time_t is2_received_age_warn; /* tick of the next warning about packets with a received_time far from our clock */
 	
 	/* the current handler function for incoming lines */
 	int	(*handler_line_in) (struct worker_t *self, struct client_t *c, int l4proto, char *s, int len);
-	int	(*handler_consume_input) (struct worker_t *self, struct client_t *c);
+	int	(*is2_input_handler) (struct worker_t *self, struct client_t *c, Aprsis2__IS2Message *message);
+	int	(*handler_consume_input) (struct worker_t *self, struct client_t *c, int start_at);
 	int	(*write) (struct worker_t *self, struct client_t *c, char *p, int len);
+	int	(*write_packet) (struct worker_t *self, struct client_t *c, struct pbuf_t *pb);
 	
 	int	(*handler_client_readable) (struct worker_t *self, struct client_t *c);
 	int	(*handler_client_writable) (struct worker_t *self, struct client_t *c);
@@ -417,13 +499,59 @@ struct client_t {
 	char	obuf[OBUF_SIZE];
 #endif
 	char filter_s[FILTER_S_SIZE];
+
+	/* IS2 output buffer: a partially built IS2 frame, owned by the client.
+	 * Packets are serialized into it as they are passed to the client,
+	 * so that nothing in here refers to pbuf_t memory, which may be
+	 * recycled by the dupecheck thread before the frame is flushed.
+	 */
+	char *is2_obuf;
+	int is2_obuf_end;      /* write position in is2_obuf */
+	int is2_obuf_packets;  /* number of ISPacket elements in is2_obuf */
+	int is2_obuf_total_len; /* total length of the ISPacket elements in is2_obuf */
+
+	Aprsis2__ISPacket is2_input_template; /* IS2 plaintext #is2-meta metadata holding buffer */
+
+	char *corepeer_is2_challenge;	/* IS2 handshake random token */
+	uint32_t corepeer_is2_sequence;	/* IS2 UDP peer sequence number of the next frame sent */
+	
+	/* frame loss tracking of the frames received from the peer */
+	uint32_t corepeer_is2_seq_highest;  /* the newest sequence number received, in wrap-around order */
+	uint64_t corepeer_is2_seq_mask;     /* bit i set: the frame highest-i has been received, or is no longer waited for */
+	uint64_t corepeer_is2_seq_lost_mask; /* bit i set: the frame highest-i was counted lost by the timeout, and is late if it arrives */
+	time_t   corepeer_is2_seq_tick;     /* when highest last moved */
+	char     corepeer_is2_seq_started;  /* highest is valid: a frame has arrived since the link came up */
+	int      corepeer_is2_seq_behind_run; /* frames in sequence behind highest, duplicates or far behind: from a restarted peer */
+	uint32_t corepeer_is2_seq_behind_first; /* the first and the last frame of that run */
+	uint32_t corepeer_is2_seq_behind_last;
+	long long corepeer_is2_dupe_frames; /* frames received twice */
+	long long corepeer_is2_late_frames; /* frames which arrived after being counted lost */
+	
+	/* snapshots of the frame counters, one per minute, a ring: the short-term loss */
+	struct is2_loss_sample_t corepeer_is2_loss[IS2_COREPEER_LOSS_SAMPLES];
+	int    corepeer_is2_loss_n; /* snapshots in the ring, up to IS2_COREPEER_LOSS_SAMPLES */
+	int    corepeer_is2_loss_i; /* the slot the next snapshot goes to */
+	time_t corepeer_is2_loss_next; /* when the next snapshot is due */
 };
+
+/*
+ *	Is this client a link to another server: an uplink, or a peer?
+ *	Packets from them are classified as coming from upstream, and they
+ *	are trusted with more than the clients are.
+ */
+
+static inline int client_is_server_link(const struct client_t *c)
+{
+	return (c->state == CSTATE_COREPEER || (c->flags & CLFLAGS_UPLINKPORT));
+}
 
 extern struct client_t *client_alloc(void);
 extern void client_free(struct client_t *c);
 extern int set_client_sockopt(struct client_t *c);
+extern int set_client_sockopt_post_login(struct client_t *c);
 extern int pass_client_to_worker(struct worker_t *wc, struct client_t *c);
 extern void worker_mark_client_connected(struct worker_t *self, struct client_t *c);
+extern void worker_client_data_start(struct worker_t *self, struct client_t *c);
 extern struct client_t *pseudoclient_setup(int portnum);
 
 
@@ -482,6 +610,37 @@ struct worker_t {
 	 * (process hangs and time jumps)
 	 */
 	unsigned int internal_packet_drops;
+
+	/* TLS: set when ssl_readable() ran out of read rounds on a client
+	 * with data left in OpenSSL's buffer, for ssl_read_pending() to go
+	 * on reading on the next round.
+	 */
+	int tls_read_pending;
+
+	/* IS2: the encoded ISPacket element of the packet currently being
+	 * distributed by process_outgoing_single(), so that a packet going
+	 * to many IS2 clients is serialized only once per worker. Two
+	 * variants: with the addresses in the Received entries for the
+	 * links to other servers, and without them for the clients.
+	 * Valid only when is2_enc_pb points to the packet being processed.
+	 */
+#define IS2_ENC_FULL 0
+#define IS2_ENC_REDACTED 1
+	struct pbuf_t *is2_enc_pb[2];
+	int is2_enc_len[2];
+	char is2_enc[2][APRSIS2_ENC_MAX];
+
+	/* The clients and peers which were left with data in their output
+	 * buffer (obuf), or with packets in the IS2 frame being built
+	 * (is2_obuf), in this round, for worker_flush_pending() to send at the
+	 * end of the round. Linked through client_t.flush_pending_next.
+	 */
+	struct client_t *flush_pending;
+
+	/* IS2: the worker's HMAC contexts for signing and verifying UDP
+	 * peer frames, keyed with the peer group keys; see aprsis2.c.
+	 */
+	struct is2_hmac_cache_t *is2_hmac;
 };
 
 extern cJSON *worker_shutdown_clients;
@@ -497,10 +656,12 @@ extern void pbuf_dupe_dump(FILE *fp);
 extern int client_postread(struct worker_t *self, struct client_t *c, int r);
 extern int client_buffer_outgoing_data(struct worker_t *self, struct client_t *c, char *p, int len);
 
-extern int client_printf(struct worker_t *self, struct client_t *c, const char *fmt, ...);
+extern int client_printf(struct worker_t *self, struct client_t *c, const char *fmt, ...) PRINTF_LIKE(3, 4);
 extern int client_write(struct worker_t *self, struct client_t *c, char *p, int len);
 extern int client_bad_filter_notify(struct worker_t *self, struct client_t *c, const char *filt);
 extern void client_close(struct worker_t *self, struct client_t *c, int errnum);
+extern void client_flush_pending_add(struct worker_t *self, struct client_t *c);
+extern void client_flush_pending_remove(struct client_t *c);
 extern void client_init(void);
 
 extern struct worker_t *worker_threads;
@@ -517,12 +678,17 @@ extern int obuf_writes_threshold;
 extern struct client_udp_t *udpclients;
 extern struct client_udp_t *udppeers;
 extern void client_udp_free(struct client_udp_t *u);
+extern void client_udp_unlist(struct client_udp_t *u);
+extern void client_udp_set_portaccount(struct client_udp_t *u, struct portaccount_t *p);
 extern struct client_udp_t *client_udp_alloc(struct client_udp_t **root, int fd, int portnum);
 extern struct client_udp_t *client_udp_find(struct client_udp_t *root, int af, int portnum);
+extern int udp_client_write(struct worker_t *self, struct client_t *c, char *p, int len);
+extern int udp_client_write_packet(struct worker_t *self, struct client_t *c, struct pbuf_t *pb);
 
 extern void inbound_connects_account(const int add, struct portaccount_t *p);
 
 extern struct portaccount_t *port_accounter_alloc(void);
+extern void port_accounter_add(struct portaccount_t *p);
 extern void port_accounter_drop(struct portaccount_t *p);
 
 extern char *strsockaddr(const struct sockaddr *sa, const int addr_len);

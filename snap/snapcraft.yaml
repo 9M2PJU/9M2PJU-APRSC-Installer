@@ -74,6 +74,8 @@ parts:
       - libcap-dev
       - zlib1g-dev
       - libsctp-dev
+      - libprotobuf-c-dev
+      - protobuf-c-compiler
     stage-packages:
       - libevent-2.1-7
       - libssl3
@@ -84,6 +86,7 @@ parts:
       set -e
       cd src
       ./configure \
+        --disable-is2 \
         --sbindir=/opt/aprsc/sbin \
         --sysconfdir=/opt/aprsc/etc \
         --localstatedir=/opt/aprsc \

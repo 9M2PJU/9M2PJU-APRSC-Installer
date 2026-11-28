@@ -77,6 +77,7 @@
 	"TH_since_last_read": "Last in",
 	"TH_software": "Ohjelmisto",
 	"TH_obuf_q": "OutQ",
+	"TH_is2_loss": "Hävikki",
 	
 	"TH_port": "Portti",
 	"TH_verified": "Verified",
@@ -122,12 +123,33 @@
 	"RXERR_disallow_srccall": "Disallowed source callsign (N0CALL or such)",
 	"RXERR_disallow_dx": "DX cluster packet",
 	"RXERR_disallow_msg_dst": "Disallowed message recipient (javaMSG, JAVATITLE, USERLIST...)",
+	"RXERR_disallow_igatecall": "Disallowed igate callsign (DisallowIgateCall)",
+	"RXERR_inv_crlf": "Packet contains a CR or LF character",
+	"RXERR_is2_too_old": "IS2 packet received too long ago (received_time in the past)",
+	"RXERR_is2_too_new": "IS2 packet from the future (received_time ahead of our clock)",
+	"RXERR_q_qac_path_not_tcpip": "Path before qAC is not TCPIP*",
 	
 	"ALARM_no_uplink": "Server does not have any uplink connections.",
 	"ALARM_packet_drop_hang": "Server has dropped packets due to forward time leaps or hangs caused by resource starvation.",
 	"ALARM_packet_drop_future": "Server has dropped packets due to backward time leaps.",
+	"ALARM_clock_ahead": "Palvelimen kello on {{skew}} sekuntia edellä tämän selaimen kelloa. IS2-paketit pudotetaan, kun palvelinten kellot poikkeavat toisistaan yli 30 sekuntia.",
+	"ALARM_clock_behind": "Palvelimen kello on {{skew}} sekuntia jäljessä tämän selaimen kellosta. IS2-paketit pudotetaan, kun palvelinten kellot poikkeavat toisistaan yli 30 sekuntia.",
 	
 	"CERT_DIALOG_TITLE": "{{ username }} autentikoitui sertifikaattia käyttäen.",
 	"CERT_SUBJECT": "Sertifikaatin haltija:",
-	"CERT_ISSUER": "Sertifikaatin myöntäjä:"
+	"CERT_ISSUER": "Sertifikaatin myöntäjä:",
+	
+	"TIMING_DIALOG_TITLE": "{{ username }} yhteyden ajoitus",
+	"TIMING_CONNECTED": "Yhdistetty:",
+	"TIMING_UP": "Yhteys ollut auki:",
+	"TIMING_LAST_IN": "Viimeisin vastaanotto:",
+	"TIMING_AGO": "sitten",
+	"TIMING_RTT": "IS2-pingin RTT:",
+	"TIMING_RTT_AVG": "ms keskimäärin",
+	"TIMING_RTT_MAX": "ms enimmillään",
+	"TIMING_RTT_WINDOW": "{{ samples }} pingiä viimeisen {{ period }} aikana",
+	"TIMING_LOSS": "IS2-kehyshävikki:",
+	"TIMING_LOSS_RECENT": "{{ lost }} / {{ total }} kehystä ({{ pct }}) viimeisen {{ period }} aikana",
+	"TIMING_LOSS_TOTAL": "{{ lost }} / {{ total }} kehystä ({{ pct }}) yhteensä",
+	"TIMING_LOSS_OTHER": "{{ dupe }} kahdennettua ja {{ late }} myöhästynyttä kehystä"
 }

@@ -12,6 +12,7 @@ FROM debian:12-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc make autoconf automake libtool \
         libevent-dev libssl-dev libcap-dev zlib1g-dev libsctp-dev \
+        libprotobuf-c-dev protobuf-c-compiler \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -19,8 +20,14 @@ WORKDIR /src
 COPY . /src/
 
 # Build aprsc. The install tree lands under /out/opt/aprsc.
+#
+# --disable-is2 turns off IS2, upstream's inter-server protocol (on by
+# default since 3.0.0). Note that this is a runtime toggle only: upstream's
+# build still compiles the protocol-buffers objects and links -lprotobuf-c
+# unconditionally, so the builder needs libprotobuf-c-dev + protobuf-c-compiler
+# either way. Drop the flag to enable IS2.
 RUN cd src \
-    && ./configure \
+    && ./configure --disable-is2 \
     && make -j"$(nproc)" \
     && make DESTDIR=/out install
 

@@ -63,6 +63,15 @@
 #endif
 #endif
 
+/* IS2, the Protocol Buffers based protocol, is work in progress but
+ * enabled by default: USE_IS2 is defined in ac-hdrs.h by configure unless
+ * "./configure --disable-is2" is given. Without it, all the entry points are
+ * compiled out - the configuration keywords for IS2 listeners, uplinks and
+ * peer group keys are rejected, and no IS2 handshake is offered to or
+ * accepted from UDP peers or plaintext clients. The IS2 tests are skipped
+ * without it.
+ */
+
 extern int fork_a_daemon;	/* fork a daemon */
 
 extern int dump_requests;	/* print requests */
@@ -82,6 +91,7 @@ extern int ibuf_size;
 
 extern int new_fileno_limit;
 extern int maxclients;
+extern int http_maxclients;
 
 extern int lastposition_storetime;
 extern int dupefilter_storetime;
@@ -92,6 +102,11 @@ extern int client_timeout;
 extern int client_login_timeout;
 
 extern int disallow_unverified;		/* don't allow unverified clients to transmit packets */
+#ifdef USE_IS2
+extern int is2_received;		/* append a Received entry to the packets received */
+extern int is2_received_addr;		/* ... with the address of the client the packet came from */
+extern int is2_received_age_drop;	/* drop IS2 packets with a received_time too far from our clock */
+#endif
 extern int quirks_mode;
 
 extern int verbose;
@@ -142,7 +157,7 @@ struct listen_config_t {
 	const char *cafile;		/* SSL ca certificate for validating client certs */
 	const char *crlfile;		/* SSL certificate revocation file */
 
-	struct addrinfo *ai;
+	struct addrinfo *ai;		/* the addresses bound, in a list of config.c's own, not of getaddrinfo() */
 	struct acl_t *acl;
 	
 	const char *filters[LISTEN_MAX_FILTERS];		/* up to 10 filters, NULL when not defined */
@@ -168,6 +183,16 @@ struct peerip_config_t {
 
 
 	int client_flags;
+};
+
+#define IS2_PEERGROUP_KEY_ID_NUM 16
+
+struct peergroup_key_t {
+	struct peergroup_key_t *next;
+	struct peergroup_key_t **prevp;
+
+	int key_id;
+	char *key;
 };
 
 struct uplink_config_t {
@@ -201,8 +226,10 @@ struct uplink_config_t {
 
 extern struct listen_config_t *listen_config;
 extern struct peerip_config_t *peerip_config;
+extern struct peergroup_key_t *peergroup_key_config;
+extern int peergroup_key_transmit;
 extern struct uplink_config_t *uplink_config_install;
-extern int uplink_config_updated;
+extern int config_generation;
 extern int listen_low_ports;
 
 extern struct sockaddr_in uplink_bind_v4;		/* address to bind when connecting out */
@@ -211,6 +238,10 @@ extern struct sockaddr_in6 uplink_bind_v6;		/* and the same for IPv6 */
 extern socklen_t uplink_bind_v6_len;
 
 #define MAX_COREPEERS		16
+#define COREPEER_IS2_PROPOSE_T_MIN	10 /* minimum/starting IS2 peering proposal timer, seconds */
+#define COREPEER_IS2_PROPOSE_T_MAX	600 /* max timer interval, cap for exponential backoff */
+#define IS2_PING_TIMEOUT	20 /* seconds */
+#define IS2_COREPEER_PING_FAIL	300 /* seconds without a ping reply before an IS2 UDP peer link falls back to the plain protocol */
 
 /* http server config */
 

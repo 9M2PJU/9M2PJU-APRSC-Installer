@@ -40,12 +40,29 @@ int check_invalid_q_callsign(const char *call, int len)
 		return -1;
 	
 	while (p < e) {
-		if ((!isalnum(*p)) && *p != '-')
+		if ((!isalnum((unsigned char)*p)) && *p != '-')
 			return -1;
 		p++;
 	}
 	
 	return 0;
+}
+
+/*
+ *	Check the path before an existing qAC: the full path before the q
+ *	construct must be TCPIP*, which is the only path a server puts there
+ *	when it generates a qAC. Anything else was written by something which
+ *	is not a compliant server, typically an igate marking packets it heard
+ *	on RF with qAC instead of qAR. javAPRSSrvr drops these too.
+ */
+
+static int q_check_qac_path(const char *via_start, const char *q_start)
+{
+	if (q_start - via_start == 7 && memcmp(via_start, ",TCPIP*", 7) == 0)
+		return 0;
+	
+	hlog(LOG_DEBUG, "q: dropping due to qAC with a path other than TCPIP* before it");
+	return INERR_Q_QAC_PATH_NOT_TCPIP; /* drop the packet */
 }
 
 /*
@@ -93,11 +110,28 @@ static int q_dropcheck( struct client_t *c, const char *pdata, char *new_q, int 
 	}
 	
 	/*
+	 * if ,qAC, is the q construct and the full path before the q construct is not TCPIP*:
+	 * {
+	 *	Dump to the packet to the reject log
+	 *	Quit processing the packet
+	 * }
+	 *
+	 * (q_start is set when the qAC came in the packet; the constructs
+	 * generated here never reach this point as qAC)
+	 */
+	
+	if (q_type == 'C' && q_start) {
+		int rc = q_check_qac_path(via_start, q_start);
+		if (rc)
+			return rc;
+	}
+	
+	/*
 	 * Produce an array of pointers pointing to each callsign in the path
 	 * after the q construct
 	 */
 	qcallc = 0;
-	if (q_start) {
+	if (q_start && q_start + 4 < path_end) {
 		p = q_start + 4;
 		while (qcallc < MAX_Q_CALLS && p < path_end) {
 			while (p < path_end && *p == ',')
@@ -122,12 +156,21 @@ static int q_dropcheck( struct client_t *c, const char *pdata, char *new_q, int 
 	 * match against ,SERVERLOGIN, or ,SERVERLOGIN:)
 	 */
 	
-	if (q_start) {
-		p = memmem(q_start+4, path_end-q_start-4, serverid, serverid_len);
-		if (p && *(p-1) == ',' && ( *(p+serverid_len) == ',' || p+serverid_len == path_end || *(p+serverid_len) == ':' )) {
-			/* TODO: The reject log should really log the offending packet */
-			hlog(LOG_DEBUG, "q: dropping due to my callsign appearing in path");
-			return INERR_Q_QPATH_MYCALL; /* drop the packet */
+	/* q_start may point past path_end, if q_process found an invalid
+	 * Q construct and cut the path before it
+	 */
+	if (q_start && q_start + 4 < path_end) {
+		/* Look at every occurrence: the first one may be a part of
+		 * another callsign, with SERVERLOGIN itself following it.
+		 */
+		p = q_start + 4;
+		while ((p = memmem(p, path_end - p, serverid, serverid_len))) {
+			if (*(p-1) == ',' && ( p+serverid_len == path_end || *(p+serverid_len) == ',' || *(p+serverid_len) == ':' )) {
+				/* TODO: The reject log should really log the offending packet */
+				hlog(LOG_DEBUG, "q: dropping due to my callsign appearing in path");
+				return INERR_Q_QPATH_MYCALL; /* drop the packet */
+			}
+			p++;
 		}
 	}
 	
@@ -338,8 +381,15 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 	
 	/* If the packet's srccall == login,
 	 * put in a TCPIP* path element and append Q construct 
+	 *
+	 * A qAI from the client itself is left in place for path tracing,
+	 * except on a client-only port, which does not trace: there the path
+	 * is replaced like for any other packet originated by the client,
+	 * as javAPRSSrvr does.
 	 */
-	if (c->validated && originated_by_client && c->flags & CLFLAGS_INPORT && q_type != 'I' && !(c->flags & CLFLAGS_UDPSUBMIT)) {
+	if (c->validated && originated_by_client && c->flags & CLFLAGS_INPORT
+	    && (q_type != 'I' || (c->flags & CLFLAGS_CLIENTONLY))
+	    && !(c->flags & CLFLAGS_UDPSUBMIT)) {
 		// where to replace from
 		*q_replace = via_start;
 		//hlog(LOG_DEBUG, "inserting TCPIP,qAC... starting at %s", *q_replace);
@@ -378,7 +428,8 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 			}
 			/* Append ,qAU,SERVERLOGIN */
 			/* Add TCPIP* in the end of the path only if it's not there already */
-			if (pathlen > 7 && strncmp(*path_end-7, ",TCPIP*", 7) == 0)
+			/* path_end may have been moved back to the q construct above */
+			if (*path_end - via_start >= 7 && strncmp(*path_end-7, ",TCPIP*", 7) == 0)
 				return snprintf(new_q, new_q_size, ",q%cU,%s", q_protocol_id, serverid);
 			else
 				return snprintf(new_q, new_q_size, ",TCPIP*,q%cU,%s", q_protocol_id, serverid);
@@ -418,14 +469,6 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 				*path_end = via_start;
 				return snprintf(new_q, new_q_size, ",TCPXX*,q%cX,%s", q_protocol_id, serverid);
 			}
-		}
-		
-		if (c->validated && (c->flags & CLFLAGS_CLIENTONLY) && originated_by_client) {
-			if (q_start)
-				*path_end = q_start;
-			else
-				*path_end = via_start;
-			return snprintf(new_q, new_q_size, ",q%cC,%s", q_protocol_id, serverid);
 		}
 		
 		/* OLD:
@@ -476,6 +519,12 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 					*(q_start + 3) = q_type = 'O';
 					// fprintf(stderr, "\treplaced qAS with qAO\n");
 				} else if (q_type == 'C') {
+					/* the qAC path check of "All packets with q constructs"
+					 * is done before the replacement, as javAPRSSrvr does
+					 */
+					int rc = q_check_qac_path(via_start, q_start);
+					if (rc)
+						return rc;
 					// FIXME: should also check callsignssid to servercall & login
 					/* Replace qAC with qAO */
 					*(q_start + 3) = q_type = 'O';
@@ -533,9 +582,12 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 			return q_dropcheck(c, pdata, new_q, new_q_size, via_start, new_q_len, q_proto, q_type, q_start, q_replace, *path_end);
 		}
 		
-		/* At this point we have packets which do not have Q constructs, and
-		 * are either (from validated clients && originated by client)
-		 * or (from unvalidated client && not originated by the client)
+		/* At this point we have packets which do not have Q constructs and
+		 * were not originated by the client: either from a validated client
+		 * on a port which is not client-only, or from an unvalidated
+		 * client. The "FROMCALL matches the login" case of the algorithm
+		 * below was handled above by replacing the path with
+		 * TCPIP*,qAC,SERVERLOGIN.
 		 */
 		 
 		/*
@@ -583,13 +635,6 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 				/* Undefined by the algorithm - there was no VIACALL */
 				return INERR_Q_I_NO_VIACALL;
 			}
-		} else if (originated_by_client) {
-			/* FROMCALL matches the login */
-			/* Add TCPIP* in the end of the path only if it's not there already */
-			if (pathlen > 7 && strncmp(*path_end-7, ",TCPIP*", 7) == 0)
-				return snprintf(new_q, new_q_size, ",qAC,%s", serverid);
-			else
-				return snprintf(new_q, new_q_size, ",TCPIP*,qAC,%s", serverid);
 		} else {
 			/* Append ,qAS,login */
 			new_q_len = snprintf(new_q, new_q_size, ",q%cS,%s", q_protocol_id, c->username);
@@ -646,8 +691,11 @@ int q_process(struct client_t *c, const char *pdata, char *new_q, int new_q_size
 	
 	/* If we haven't generated a new Q construct, return a pointer to the existing one */
 	if (!new_q_len) {
-		if (q_start == NULL)
-			hlog(LOG_ERR, "q: Did not find or generate a Q construct (from client %s fd %d): %s", c->username, c->fd, pdata);
+		if (q_start == NULL) {
+			/* the packet is not NUL-terminated: log the header */
+			hlog_packet(LOG_ERR, pdata, pathlen, "q: Did not find or generate a Q construct (from client %s fd %d): ", c->username, c->fd);
+			return INERR_Q_BUG;
+		}
 		*new_q_start = q_start + 1;
 	}
 	

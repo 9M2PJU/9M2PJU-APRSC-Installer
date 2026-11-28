@@ -6,7 +6,8 @@
 #include "xpoll.h"
 #include "tls.h"
 
-const char version_build[] = VERSION "-" SRCVERSION VERSION_BRANCH;
+char verstr_progname[] = PROGNAME;
+char version_build[] = VERSION "-" SRCVERSION VERSION_BRANCH;
 const char verstr[]        = PROGNAME " " VERSION "-" SRCVERSION VERSION_BRANCH;
 const char verstr_aprsis[] = PROGNAME " " VERSION "-" SRCVERSION VERSION_BRANCH;
 const char verstr_http[] = PROGNAME "/" VERSION;
@@ -44,5 +45,8 @@ const char verstr_features[] =
 #endif
 #ifdef USE_SCTP
 	" sctp"
+#endif
+#ifdef USE_IS2
+	" is2"
 #endif
 ;

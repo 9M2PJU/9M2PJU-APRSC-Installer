@@ -48,22 +48,25 @@ VPATH = @srcdir@
 # Compiler and flags
 CC=		@CC@
 PROF=
-CFLAGS=		@CFLAGS@ @CPPFLAGS@ @CFLAGS_ARCH@ $(PROF) $(DEFS)
+CFLAGS=		@CFLAGS@ @CPPFLAGS@ @CFLAGS_ARCH@ @OPENSSL_CFLAGS@ @HARDEN_CFLAGS@ $(PROF) $(DEFS)
 
 # On solaris, should use -D_REENTRANT  CFLAGS
 
 # Linker and flags
 LD=		@LD@
-LDFLAGS=	@LDFLAGS@ $(PROF)
+LDFLAGS=	@LDFLAGS@ @HARDEN_LDFLAGS@ $(PROF)
 
 INSTALL=	$(srcdir)/install-sh
 INSTALL_PROGRAM=$(INSTALL)  -m 755
 INSTALL_DATA=	$(INSTALL)  -m 644
 INSTALL_DIR=$(INSTALL)  -m 755 -d
 
+
 LIBS=		@LIBEVENT@ @LIBM@ @LIBRT@ @LIBPTHREAD@ \
 		@LIBSOCKET@ @LIBGETNAMEINFO@ \
-		@LIBCAP@ @LIBRESOLV@ @LIBZ@ @LIBCRYPTO@ @LIBSSL@
+		@LIBCAP@ @LIBRESOLV@ @LIBZ@ \
+		@LIBPROTOBUFC@ \
+		@OPENSSL_LIBS@
 
 #LIBS += -L/data/www/mapt1/extsrc/libevent-2.0.14-stable/installed/usr/local/lib
 #CFLAGS += -I/data/www/mapt1/extsrc/libevent-2.0.14-stable/installed/usr/local/include
@@ -133,11 +136,11 @@ WEBFILES = \
 	src/web/bootstrap/fonts/glyphicons-halflings-regular.woff2
  	
 testinstall:
-	mkdir -p ../tests/web ../tests/data ../tests/logs
+	mkdir -p ../tests/web ../tests/data
 	cp -p $(subst src/,,$(WEBFILES)) ../tests/web/
 
 test: all testinstall
-	cd ../tests && make
+	cd ../tests && make test
 
 # -------------------------------------------------------------------- #
 
@@ -170,10 +173,11 @@ OBJS = aprsc.o accept.o worker.o errno_aprsc.o \
 	filter.o cellmalloc.o historydb.o \
 	counterdata.o status.o cJSON.o \
 	http.o tls.o sctp.o version.o \
+	aprsis2.pb-c.o aprsis2.o aprsis2plain.o \
 	@LIBOBJS@
 
 clean:
-	rm -f *.o *~ */*~ ../*~ core *.d
+	rm -f *.o *~ */*~ ../*~ core *.d *.pb-c.*
 	rm -f ../svn-commit* svn-commit*
 
 distclean: clean
@@ -198,12 +202,17 @@ aprsc: $(OBJS)
 
 version.o: version_data.h
 
+aprsis2.pb-c.c: aprsis2.proto
+	protoc-c --c_out=. $<
+
+aprsis2.pb-c.h: aprsis2.pb-c.c
+$(OBJS): aprsis2.pb-c.h
+
 aprsc.8 : % : %.in VERSION Makefile
-	perl -ne "s{\@DATEVERSION\@}{$(VERSION)-$(SRCVERSION) - $(DATE)}g;	\
-	          s{\@VARRUN\@}{$(VARRUN)}g;			\
-	          s{\@VARLOG\@}{$(VARLOG)}g;			\
-	          s{\@CFGFILE\@}{$(CFGFILE)}g;			\
-		  print;"					\
+	sed -e "s|@DATEVERSION@|$(VERSION)-$(SRCVERSION) - $(DATE)|g"	\
+	    -e "s|@VARRUN@|$(VARRUN)|g"				\
+	    -e "s|@VARLOG@|$(VARLOG)|g"				\
+	    -e "s|@CFGFILE@|$(CFGFILE)|g"				\
 	 < $< > $@
 
 
@@ -263,9 +272,7 @@ dist-upload: dist
 	ssh aprsc-dist "cd /data/www/hes/html/aprsc/down/ && rm aprsc-latest.tar.gz; ln -s $(DISTVERSION).tar.gz aprsc-latest.tar.gz"
 
 rpm/aprsc.spec: rpm/aprsc.spec.in
-	perl -ne "s{\@VERSION\@}{$(RPMVERSION)}g;	\
-		  s{\@DATE0\@}{$(DATE0)}g;		\
-		  print;"				\
+	sed -e "s|@VERSION@|$(RPMVERSION)|g"	\
 		  < rpm/aprsc.spec.in	\
 		  > rpm/aprsc.spec
 
@@ -273,16 +280,14 @@ rpm/aprsc.spec: rpm/aprsc.spec.in
 
 .PHONY: make-deb make-rpm
 
+# Debian package version: the source version, the distribution codename and
+# a package revision, for example 2.1.23.g1234567+noble1
+DEBVERSION:=$(patsubst aprsc-%,%,$(DISTVERSION))+$(subst /,,$(LINUXCODENAME))1
+
 make-deb:
 	if [ -f debian/changelog.release ] ; then \
-	perl -ne "\$$ver = '$(DISTVERSION)'; 	\
-		  \$$ver =~ s/^.*?-//;	\
-		  \$$cname = '$(LINUXCODENAME)';	\
-		  \$$cname =~ s/\///g;		\
-		  \$$ver .= \"+\$$cname\" . '1';	\
-		  s{\@VERSION\@}{\$$ver}g;	\
-		  s{\@RFCDATE\@}{$(RFCDATE)}g;	\
-		  print;"			\
+	sed -e "s|@VERSION@|$(DEBVERSION)|g"	\
+	    -e "s|@RFCDATE@|$(RFCDATE)|g"	\
 		  < debian/changelog.release	\
 		  > debian/changelog ; \
 	fi
@@ -293,11 +298,14 @@ make-rpm: # actually just a reminder of how to do it..
 
 # -------------------------------------------------------------------- #
 
-MARKDOWN=perl ../tools/Markdown.pl
+# GitHub-flavoured CommonMark, so that the published HTML matches the
+# rendering on GitHub; the extensions add tables and automatic links
+MARKDOWN=cmark-gfm --unsafe -e table -e autolink -e strikethrough
 WEBDOCS=/data/www/hes/html/aprsc
 DOCS=README.md INSTALLING.md BUILDING.md CONFIGURATION.md DEBUGGING.md \
 	HOME.md CONTRIBUTING.md MONITORING.md TIPS.md WINDOWS.md \
-	TRANSLATING.md
+	TRANSLATING.md SCTP.md IS2.md IS2PLAIN.md IS2PEERING.md IS2UPGRADE.md \
+	IS2RECEIVED.md
 DESTDOCS=$(addprefix $(WEBDOCS)/,$(addsuffix .html,$(basename $(DOCS))))
 SRCDOCS=$(addprefix ../doc/,$(DOCS))
 install-webdoc: $(DESTDOCS)

@@ -24,6 +24,8 @@
 #include <event2/event.h>  
 #include <event2/http.h>  
 #include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/listener.h>
 #include <event2/keyvalq_struct.h>
 
 #if 0
@@ -62,8 +64,43 @@ const char *compr_type_strings[] = {
 
 int http_shutting_down;
 int http_reconfiguring;
+int http_config_applied = -1; /* the config_generation applied by the http thread, -1 before the first */
 
 unsigned long http_requests = 0;
+unsigned long http_connections = 0;		/* connections accepted */
+unsigned long http_connections_rejected = 0;	/* ... and closed right away for being over the limit */
+int http_clients = 0;				/* connections open now */
+int http_clients_max = 0;			/* the limit in effect */
+
+/*
+ *	Per-connection context. libevent 2.1 has no hook on the accept of an
+ *	HTTP server connection which would give the connection itself: the
+ *	bufferevent callback runs before the connection is created, and the
+ *	first request callback only when a request has been read, which an
+ *	idle connection never sends. So the connection is picked up on the
+ *	next round of the event loop, from the callback argument the server
+ *	has set on the bufferevent by then, which is the connection the
+ *	bufferevent belongs to. A close callback on the connection then
+ *	counts it out.
+ */
+struct http_conn_t {
+	struct bufferevent *bev;
+	struct event *attach_ev;	/* the timer which picks up the connection */
+	struct http_conn_t *next;	/* on the list of connections waiting for it */
+	struct http_conn_t **prevp;
+};
+
+static struct http_conn_t *http_conn_attaching = NULL;
+
+/* the listeners of the HTTP servers, for pausing them all when accept()
+ * runs out of file descriptors */
+struct http_listener_t {
+	struct evconnlistener *listener;
+	struct http_listener_t *next;
+};
+
+static struct http_listener_t *http_listeners = NULL;
+static struct event *ev_listener_resume = NULL;
 
 struct http_static_t {
 	char	*name;
@@ -139,7 +176,7 @@ static char *http_content_type(const char *fn)
 {
 	struct http_static_t *cmdp;
 	static char default_ctype[] = "text/html";
-	char *s;
+	const char *s;
 	
 	s = strrchr(fn, '.');
 	if (!s)
@@ -252,7 +289,7 @@ int pseudoclient_push_packet(struct worker_t *worker, struct client_t *pseudocli
 	pseudoclient->username_len = strlen(pseudoclient->username);
 	
 	/* ok, try to digest the packet */
-	e = incoming_parse(worker, pseudoclient, packet, packet_len);
+	e = incoming_parse(worker, pseudoclient, packet, packet_len, NULL);
 
 	pseudoclient->username[0] = 0;
 	pseudoclient->username_len = 0;
@@ -287,7 +324,7 @@ static void http_upload_position(struct evhttp_request *r, const char *remote_ho
 	char *login_string = NULL;
 	char *packet = NULL;
 	char *username = NULL;
-	char validated;
+	int validated;
 	int e;
 	int packet_len;
 	
@@ -314,6 +351,10 @@ static void http_upload_position(struct evhttp_request *r, const char *remote_ho
 	/* get the HTTP POST body */
 	bufin = evhttp_request_get_input_buffer(r);
 	l = evbuffer_copyout(bufin, post, MAX_HTTP_POST_DATA);
+	if (l < 0) {
+		evhttp_send_error(r, HTTP_INTERNAL, "Could not read request body");
+		return;
+	}
 	
 	/* Just for convenience and safety, null-terminate. Easier to log. */
 	post[MAX_HTTP_POST_DATA] = 0;
@@ -325,7 +366,7 @@ static void http_upload_position(struct evhttp_request *r, const char *remote_ho
 		return;
 	}
 	
-	hlog(LOG_DEBUG, "got post data: %s", post);
+	hlog_packet(LOG_DEBUG, post, l, "got post data: ");
 	
 	packet_len = loginpost_split(post, l, &login_string, &packet);
 	if (packet_len == -1) {
@@ -343,8 +384,8 @@ static void http_upload_position(struct evhttp_request *r, const char *remote_ho
 		return;
 	}
 	
-	hlog(LOG_DEBUG, "login string: %s", login_string);
-	hlog(LOG_DEBUG, "packet: %s", packet);
+	hlog_packet(LOG_DEBUG, login_string, strlen(login_string), "login string: ");
+	hlog_packet(LOG_DEBUG, packet, packet_len, "packet: ");
 	
 	/* process the login string */
 	validated = http_udp_upload_login(remote_host, login_string, &username, "HTTP POST");
@@ -372,7 +413,7 @@ static void http_upload_position(struct evhttp_request *r, const char *remote_ho
 	e = pseudoclient_push_packet(http_worker, http_pseudoclient, username, packet, packet_len);
 
 	if (e < 0) {
-		hlog(LOG_DEBUG, "http incoming packet parse failure code %d: %s", e, packet);
+		hlog_packet(LOG_DEBUG, packet, packet_len, "http incoming packet parse failure code %d: ", e);
 		evhttp_send_error(r, HTTP_BADREQUEST, "Packet parsing failure");
 		return;
 	}
@@ -565,7 +606,7 @@ static void http_static_file(struct evhttp_request *r, const char *fname)
 	char *contenttype;
 	char *buf;
 	
-	fd = open(fname, 0, O_RDONLY);
+	fd = open(fname, O_RDONLY);
 	if (fd < 0) {
 		if (errno == ENOENT) {
 			/* don't complain about missing motd.html - it's optional. */
@@ -685,7 +726,7 @@ static void http_strings(struct evhttp_request *r, const char *uri)
 		//hlog(LOG_DEBUG, "lang: %s, checking against %d languages", lang, http_language_count);
 		
 		int i;
-		for (i = 0; i < http_language_count; i++) {
+		for (i = 0; lang && i < http_language_count; i++) {
 			if (strcasecmp(lang, http_language_files[i]->name) == 0) {
 				hlog(LOG_DEBUG, "http strings query: %s: %s", lang, http_language_files[i]->filename);
 				evhttp_clear_headers(&args);
@@ -785,6 +826,182 @@ static void http_timer(evutil_socket_t fd, short events, void *arg)
 	event_add(ev_timer, &http_timer_tv);
 }
 
+/*
+ *	The connection has been closed, or it is being rejected and closed.
+ */
+
+static void http_conn_closed(struct evhttp_connection *evcon, void *arg)
+{
+	struct http_conn_t *hc = arg;
+	
+	hfree(hc);
+	http_clients--;
+}
+
+static void http_conn_attach_done(struct http_conn_t *hc)
+{
+	event_free(hc->attach_ev);
+	hc->attach_ev = NULL;
+	
+	*hc->prevp = hc->next;
+	if (hc->next)
+		hc->next->prevp = hc->prevp;
+}
+
+/*
+ *	Pick up a connection accepted on the previous round of the event
+ *	loop, and if it is over the limit, close it. The server has by now
+ *	set its callbacks on the bufferevent, with the connection as their
+ *	argument. This runs at a higher priority than the I/O callbacks, so
+ *	that the connection can not be closed and freed by one of them first.
+ */
+
+static void http_conn_attach(evutil_socket_t fd, short events, void *arg)
+{
+	struct http_conn_t *hc = arg;
+	struct evhttp_connection *evcon = NULL;
+	bufferevent_data_cb readcb = NULL;
+	
+	http_conn_attach_done(hc);
+	
+	bufferevent_getcb(hc->bev, &readcb, NULL, NULL, (void **)&evcon);
+	if (!readcb || !evcon || evhttp_connection_get_bufferevent(evcon) != hc->bev) {
+		hlog(LOG_ERR, "http: a new connection is not set up by the server as expected, not counting it");
+		hfree(hc);
+		http_clients--;
+		return;
+	}
+	
+	evhttp_connection_set_closecb(evcon, http_conn_closed, hc);
+	
+	if (http_clients > http_clients_max) {
+		static time_t rejected_logged = 0;
+		
+		http_connections_rejected++;
+		if (tick - rejected_logged > 60) {
+			rejected_logged = tick;
+			hlog(LOG_WARNING, "http: %d connections open, over the limit of %d: closing new connections (%lu closed so far)",
+				http_clients, http_clients_max, http_connections_rejected);
+		}
+		
+		/* closes the socket, and calls http_conn_closed */
+		evhttp_connection_free(evcon);
+	}
+}
+
+/*
+ *	A connection has been accepted on an HTTP server: give it its
+ *	bufferevent, count it, and have it picked up on the next round.
+ *	Returning NULL would make the server use a bufferevent of its own, so
+ *	an allocation failure leaves the connection uncounted.
+ */
+
+static struct bufferevent *http_conn_new(struct event_base *base, void *arg)
+{
+	struct timeval now_tv = { 0, 0 };
+	struct bufferevent *bev;
+	struct http_conn_t *hc;
+	
+	bev = bufferevent_socket_new(base, -1, 0);
+	if (!bev) {
+		hlog(LOG_ERR, "http: bufferevent_socket_new failed for a new connection");
+		return NULL;
+	}
+	
+	hc = hmalloc(sizeof(*hc));
+	memset(hc, 0, sizeof(*hc));
+	hc->bev = bev;
+	
+	hc->attach_ev = evtimer_new(base, http_conn_attach, hc);
+	event_priority_set(hc->attach_ev, 0);
+	evtimer_add(hc->attach_ev, &now_tv);
+	
+	hc->next = http_conn_attaching;
+	hc->prevp = &http_conn_attaching;
+	if (hc->next)
+		hc->next->prevp = &hc->next;
+	http_conn_attaching = hc;
+	
+	http_connections++;
+	http_clients++;
+	
+	return bev;
+}
+
+/*
+ *	The connection limit: as configured, or by default what is left of
+ *	the file descriptors above MaxClients.
+ */
+
+static int http_clients_limit(void)
+{
+	int l, m;
+	
+	if (http_maxclients > 0)
+		return http_maxclients;
+	
+	/* what is left above MaxClients and 200 spare descriptors, but at
+	 * least a tenth of the descriptors, or 100, whichever is smaller */
+	l = fileno_limit - maxclients - 200;
+	m = fileno_limit / 10;
+	if (m > 100)
+		m = 100;
+	if (l < m)
+		l = m;
+	if (l < 1)
+		l = 1;
+	
+	return l;
+}
+
+/*
+ *	Resume the listeners paused by an accept() failure a second ago
+ */
+
+static void http_listener_resume(evutil_socket_t fd, short events, void *arg)
+{
+	struct http_listener_t *l;
+	
+	hlog(LOG_DEBUG, "http: resuming the HTTP listeners");
+	for (l = http_listeners; (l); l = l->next)
+		evconnlistener_enable(l->listener);
+}
+
+/*
+ *	accept() failed on an HTTP listener. The listener's read event is
+ *	level-triggered, so when the process is out of file descriptors,
+ *	the failure would repeat on every round of the event loop, spinning
+ *	the thread. Pause the listeners for a second instead; the connections
+ *	wait in the kernel's backlog meanwhile.
+ */
+
+static void http_listener_error(struct evconnlistener *lev, void *arg)
+{
+	static time_t error_logged = 0;
+	int err = EVUTIL_SOCKET_ERROR();
+	struct timeval resume_tv = { 1, 0 };
+	struct http_listener_t *l;
+	
+	if (err != EMFILE && err != ENFILE) {
+		if (tick - error_logged > 60) {
+			error_logged = tick;
+			hlog(LOG_ERR, "http: accept() failed: %s", strerror(err));
+		}
+		return;
+	}
+	
+	if (tick - error_logged > 60) {
+		error_logged = tick;
+		hlog(LOG_ERR, "http: accept() failed: %s - pausing the HTTP listeners for a second", strerror(err));
+	}
+	
+	for (l = http_listeners; (l); l = l->next)
+		evconnlistener_disable(l->listener);
+	
+	if (!evtimer_pending(ev_listener_resume, NULL))
+		evtimer_add(ev_listener_resume, &resume_tv);
+}
+
 static void http_srvr_defaults(struct evhttp *srvr)
 {
 	// limit what the clients can do a bit
@@ -793,14 +1010,14 @@ static void http_srvr_defaults(struct evhttp *srvr)
 	evhttp_set_max_body_size(srvr, 10*1024);
 	evhttp_set_max_headers_size(srvr, 10*1024);
 	
-	// TODO: How to limit the amount of concurrent HTTP connections?
+	// count the connections, and limit them
+	evhttp_set_bevcb(srvr, http_conn_new, NULL);
 }
 
 static void http_server_free(void)
 {
 	if (ev_timer) {
-		event_del(ev_timer);
-		hfree(ev_timer);
+		event_free(ev_timer);
 		ev_timer = NULL;
 	}
 	
@@ -812,6 +1029,27 @@ static void http_server_free(void)
 	if (srvr_upload) {
 		evhttp_free(srvr_upload);
 		srvr_upload = NULL;
+	}
+	
+	/* the listeners went with the servers */
+	while (http_listeners) {
+		struct http_listener_t *l = http_listeners;
+		http_listeners = l->next;
+		hfree(l);
+	}
+	
+	if (ev_listener_resume) {
+		event_free(ev_listener_resume);
+		ev_listener_resume = NULL;
+	}
+	
+	/* connections accepted on the last round, not picked up yet: the
+	 * servers have closed them */
+	while (http_conn_attaching) {
+		struct http_conn_t *hc = http_conn_attaching;
+		http_conn_attach_done(hc);
+		hfree(hc);
+		http_clients--;
 	}
 	
 	if (libbase) {
@@ -857,7 +1095,7 @@ void lang_scan(void)
 	if (ret == 0) {
 		int i;
 		
-		hlog(LOG_DEBUG, "%ld language files found", globbuf.gl_pathc);
+		hlog(LOG_DEBUG, "%zu language files found", globbuf.gl_pathc);
 		
 		new_language_files = hmalloc(sizeof(*new_language_files) * globbuf.gl_pathc);
 		memset(new_language_files, 0, sizeof(*new_language_files) * globbuf.gl_pathc);
@@ -962,6 +1200,11 @@ void http_thread(void *asdf)
 			
 			// shut down existing instance
 			http_server_free();
+			if (http_clients)
+				hlog(LOG_ERR, "http: %d connections still counted after the servers were freed", http_clients);
+			
+			http_clients_max = http_clients_limit();
+			hlog(LOG_INFO, "HTTP connection limit %d%s", http_clients_max, (http_maxclients > 0) ? "" : " (default)");
 			
 			lang_scan();
 			
@@ -971,10 +1214,15 @@ void http_thread(void *asdf)
 #else
                         libbase = event_init(); // libevent 1.x
 #endif
+			// two priorities: 0 for picking up new connections, 1 for the rest
+			event_base_priority_init(libbase, 2);
 			
 			// timer for the whole libevent, to catch shutdown signal
 			ev_timer = event_new(libbase, -1, EV_TIMEOUT, http_timer, NULL);
 			event_add(ev_timer, &http_timer_tv);
+			
+			// timer for resuming the listeners after an accept() failure
+			ev_listener_resume = evtimer_new(libbase, http_listener_resume, NULL);
 			
 			for (lc = http_config; (lc); lc = lc->next) {
 				hlog(LOG_INFO, "Binding HTTP %s socket %s:%d", lc->upload_port ? "upload" : "status", lc->host, lc->port);
@@ -1003,10 +1251,22 @@ void http_thread(void *asdf)
 				if (!handle) {
 					hlog(LOG_ERR, "Failed to bind HTTP socket %s:%d: %s", lc->host, lc->port, strerror(errno));
 					// TODO: should exit?
+					continue;
 				}
+				
+				struct http_listener_t *l = hmalloc(sizeof(*l));
+				l->listener = evhttp_bound_socket_get_listener(handle);
+				l->next = http_listeners;
+				http_listeners = l;
+				evconnlistener_set_error_cb(l->listener, http_listener_error);
 			}
 			
 			hlog(LOG_INFO, "HTTP thread ready.");
+			
+			/* the http configuration list has been walked: the main
+			 * thread may now read the next configuration */
+			__sync_synchronize();
+			http_config_applied = config_generation;
 		}
 		
 		event_base_dispatch(libbase);

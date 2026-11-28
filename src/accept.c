@@ -45,6 +45,7 @@
 #include "client_heard.h"
 #include "keyhash.h"
 #include "tls.h"
+#include "aprsis2.h"
 #include "sctp.h"
 
 #ifdef USE_SCTP
@@ -57,7 +58,9 @@ static struct listen_t *listen_list;
 
 int accept_shutting_down;
 int accept_reconfiguring;
-time_t accept_reconfigure_after_tick = 0;
+int accept_reconfigure_generation; /* counts the reconfigurations the main thread has asked of the accept thread: reloads and listener bind retries */
+int accept_config_applied = -1; /* the accept_reconfigure_generation applied by the accept thread, -1 before the first */
+time_t accept_reconfigure_after_tick = 0; /* when the main thread should ask for a retry of a listener which could not be bound, 0 for never */
 
 /* pseudoworker + pseudoclient for incoming UDP packets */
 struct worker_t *udp_worker = NULL;
@@ -85,6 +88,10 @@ static void listener_free(struct listen_t *l)
 	if (l->udp) {
 		l->fd = -1;
 
+		/* Clients on the TCP port of the same number hold the UDP
+		 * socket, and it stays open until they go. New clients must
+		 * not get a UDP feed from a listener which is gone. */
+		client_udp_unlist(l->udp);
 		client_udp_free(l->udp);
 	}
 
@@ -111,6 +118,18 @@ static void listener_free(struct listen_t *l)
 		*(l->prevp) = l->next;
 	
 	hfree(l);
+}
+
+/*
+ *	Protocol of a listener, as in the configuration
+ */
+
+static const char *listener_proto_str(struct listen_t *l)
+{
+	if (l->ai_protocol == IPPROTO_SCTP)
+		return "sctp";
+	
+	return (l->udp) ? "udp" : "tcp";
 }
 
 /*
@@ -167,27 +186,58 @@ static void listener_copy_filters(struct listen_t *l, struct listen_config_t *lc
 static int open_tcp_listener(struct listen_t *l, const struct addrinfo *ai, char *which)
 {
 	int arg;
-	int f;
+	int f = -1;
 	
 	hlog(LOG_INFO, "Binding listening %s socket: %s", which, l->addr_s);
 	
-	if ((f = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol)) < 0) {
-		hlog(LOG_CRIT, "socket(): %s\n", strerror(errno));
-		return -1;
+#ifdef USE_SCTP
+	if (ai->ai_protocol == IPPROTO_SCTP) {
+		/* An SCTP listener with a list of addresses is multi-homed on
+		 * them, unlike separate IPv4 and IPv6 listeners, which give
+		 * single-path associations without failover.
+		 */
+		const struct addrinfo *a;
+		const struct sockaddr **addrs;
+		socklen_t *lens;
+		int n = 0;
+		
+		for (a = ai; (a); a = a->ai_next)
+			n++;
+		addrs = hmalloc(n * sizeof(*addrs));
+		lens = hmalloc(n * sizeof(*lens));
+		for (a = ai, n = 0; (a); a = a->ai_next, n++) {
+			addrs[n] = a->ai_addr;
+			lens[n] = a->ai_addrlen;
+		}
+		
+		f = sctp_socket_multihome(ai->ai_family, addrs, lens, n, 1, "Listener", l->name);
+		hfree(addrs);
+		hfree(lens);
+		if (f < 0)
+			return -1;
 	}
-	
-	arg = 1;
-	if (setsockopt(f, SOL_SOCKET, SO_REUSEADDR, (char *)&arg, sizeof(arg)) == -1)
-		hlog(LOG_ERR, "setsockopt(%s, SO_REUSEADDR) failed for listener: %s", l->addr_s, strerror(errno));
-#ifdef SO_REUSEPORT
-	if (setsockopt(f, SOL_SOCKET, SO_REUSEPORT, (char *)&arg, sizeof(arg)) == -1)
-		hlog(LOG_ERR, "setsockopt(%s, SO_REUSEPORT) failed for listener: %s", l->addr_s, strerror(errno));
 #endif
 	
-	if (bind(f, ai->ai_addr, ai->ai_addrlen)) {
-		hlog(LOG_CRIT, "bind(%s): %s", l->addr_s, strerror(errno));
-		close(f);
-		return -1;
+	if (f < 0) {
+		/* a TCP socket, bound to the one address */
+		if ((f = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol)) < 0) {
+			hlog(LOG_CRIT, "socket(): %s\n", strerror(errno));
+			return -1;
+		}
+		
+		arg = 1;
+		if (setsockopt(f, SOL_SOCKET, SO_REUSEADDR, (char *)&arg, sizeof(arg)) == -1)
+			hlog(LOG_ERR, "setsockopt(%s, SO_REUSEADDR) failed for listener: %s", l->addr_s, strerror(errno));
+#ifdef SO_REUSEPORT
+		if (setsockopt(f, SOL_SOCKET, SO_REUSEPORT, (char *)&arg, sizeof(arg)) == -1)
+			hlog(LOG_ERR, "setsockopt(%s, SO_REUSEPORT) failed for listener: %s", l->addr_s, strerror(errno));
+#endif
+		
+		if (bind(f, ai->ai_addr, ai->ai_addrlen)) {
+			hlog(LOG_CRIT, "bind(%s): %s", l->addr_s, strerror(errno));
+			close(f);
+			return -1;
+		}
 	}
 	
 	if (listen(f, SOMAXCONN)) {
@@ -239,7 +289,7 @@ static int open_udp_listener(struct listen_t *l, const struct addrinfo *ai)
 
 	c = client_udp_alloc((l->corepeer) ? &udppeers : &udpclients, fd, l->portnum);
 	c->af = ai->ai_family;
-	c->portaccount = l->portaccount;
+	client_udp_set_portaccount(c, l->portaccount);
 
 	if (1) {
 		int len, arg;
@@ -290,8 +340,23 @@ static int open_listener(struct listen_config_t *lc)
 	
 	l->portaccount = port_accounter_alloc();
 	
-	/* Pick first of the AIs for this listen definition */
+	/* Pick first of the AIs for this listen definition. An SCTP listener
+	 * binds all of them, and shows them all.
+	 */
 	l->addr_s = strsockaddr( lc->ai->ai_addr, lc->ai->ai_addrlen );
+#ifdef USE_SCTP
+	if (lc->ai->ai_protocol == IPPROTO_SCTP) {
+		struct addrinfo *a;
+		for (a = lc->ai->ai_next; (a); a = a->ai_next) {
+			char *s = strsockaddr(a->ai_addr, a->ai_addrlen);
+			char *joined = hmalloc(strlen(l->addr_s) + 2 + strlen(s) + 1);
+			sprintf(joined, "%s, %s", l->addr_s, s);
+			hfree(s);
+			hfree(l->addr_s);
+			l->addr_s = joined;
+		}
+	}
+#endif
 	l->name   = hstrdup(lc->name);
 	l->portnum = lc->portnum;
 	l->ai_protocol = lc->ai->ai_protocol;
@@ -323,9 +388,9 @@ static int open_listener(struct listen_config_t *lc)
 	if (i < 0) {
 		hlog(LOG_DEBUG, "... failed");
 		listener_free(l);
-		/* trigger reconfiguration after 30 seconds; probably an IP
-		 * address that we tried to bind was not yet configured and
-		 * it'll appear later in the boot process
+		/* ask the main thread for a reconfiguration after 30 seconds;
+		 * probably an IP address that we tried to bind was not yet
+		 * configured and it'll appear later in the boot process
 		 */
 		accept_reconfigure_after_tick = tick + 30;
 		return -1;
@@ -518,8 +583,8 @@ static int close_removed_listeners(void)
 		
 		struct listen_config_t *lc = find_listen_config_id(listen_config, l->id);
 		if (!lc) {
-			hlog(LOG_INFO, "Listener %d (%s) no longer in configuration, closing port...",
-				l->id, l->addr_s);
+			hlog(LOG_INFO, "Listener %d (%s %s) no longer in configuration, closing port...",
+				l->id, listener_proto_str(l), l->addr_s);
 			listener_free(l);
 			closed++;
 		}
@@ -661,7 +726,7 @@ static void accept_process_udpsubmit(struct listen_t *l, char *buf, int len, cha
 	char *login_string = NULL;
 	char *packet = NULL;
 	char *username = NULL;
-	char validated;
+	int validated;
 	int e;
 	
 	//hlog(LOG_DEBUG, "got udp submit: %.*s", len, buf);
@@ -682,8 +747,8 @@ static void accept_process_udpsubmit(struct listen_t *l, char *buf, int len, cha
 		return;
 	}
 	
-	hlog(LOG_DEBUG, "UDP submit [%s]: login string: %s", remote_host, login_string);
-	hlog(LOG_DEBUG, "UDP submit [%s]: packet: %s", remote_host, packet);
+	hlog_packet(LOG_DEBUG, login_string, strlen(login_string), "UDP submit [%s]: login string: ", remote_host);
+	hlog_packet(LOG_DEBUG, packet, packet_len, "UDP submit [%s]: packet: ", remote_host);
 	
 	/* process the login string */
 	validated = http_udp_upload_login(remote_host, login_string, &username, "UDP submit");
@@ -714,9 +779,9 @@ static void accept_process_udpsubmit(struct listen_t *l, char *buf, int len, cha
 	udp_pseudoclient->portaccount = NULL;
 	
 	if (e < 0)
-		hlog(LOG_DEBUG, "UDP submit [%s]: Incoming packet parse failure code %d: %s", remote_host, e, packet);
+		hlog_packet(LOG_DEBUG, packet, packet_len, "UDP submit [%s]: Incoming packet parse failure code %d: ", remote_host, e);
 	else
-		hlog(LOG_DEBUG, "UDP submit [%s]: Incoming packet parsed, code %d: %s", remote_host, e, packet);
+		hlog_packet(LOG_DEBUG, packet, packet_len, "UDP submit [%s]: Incoming packet parsed, code %d: ", remote_host, e);
 }
 
 /*
@@ -740,6 +805,17 @@ static void accept_udp_recv(struct listen_t *l)
 			continue;
 		}
 		
+		/* With MSG_TRUNC, Linux returns the real length of the datagram even
+		 * when it did not fit in the buffer - do not process it.
+		 */
+		if (i > (int)sizeof(buf)-1) {
+			hlog(LOG_DEBUG, "accept thread discarded an oversized UDP packet of %d bytes", i);
+			continue;
+		}
+		
+		/* the packet in the end of the datagram is used as a string */
+		buf[i] = 0;
+
 		addrs = strsockaddr(&addr.sa, addrlen);
 		accept_process_udpsubmit(l, buf, i, addrs);
 		hfree(addrs);
@@ -787,7 +863,7 @@ struct client_t *accept_client_for_listener(struct listen_t *l, int fd, char *ad
 	/* text format of servers' connected IP address + port */
 	if (getsockname(fd, &sa_loc.sa, &addr_len_loc) == 0) { /* Fails very rarely.. */
 		if (addr_len_loc > sizeof(sa_loc))
-			hlog(LOG_ERR, "accept_client_for_listener: getsockname for client %s truncated local address of %d to %ld bytes", c->addr_rem, addr_len_loc, sizeof(sa_loc));
+			hlog(LOG_ERR, "accept_client_for_listener: getsockname for client %s truncated local address of %u to %zu bytes", c->addr_rem, addr_len_loc, sizeof(sa_loc));
 		/* present my socket end address as a malloced string... */
 		s = strsockaddr( &sa_loc.sa, addr_len_loc );
 	} else {
@@ -959,9 +1035,13 @@ static void do_accept(struct listen_t *l)
 	hfree(s);
 
 	c->state   = CSTATE_LOGIN;
-	/* use the default login handler */
-	c->handler_line_in = &login_handler;
 	c->keepalive = tick + keepalive_interval;
+	
+	/* use the default login handler */
+	if (c->flags & CLFLAGS_IS2)
+		c->is2_input_handler = &is2_input_handler_login;
+	else
+		c->handler_line_in = &login_handler;
 
 #ifdef USE_SSL
 	if (l->ssl) {
@@ -1084,6 +1164,7 @@ static int accept_liveupgrade_single(cJSON *client, int *rxerr_map, int rxerr_ma
 {
 	cJSON *fd, *listener_id, *username, *time_connect, *tick_connect;
 	cJSON *state;
+	cJSON *link;
 	cJSON *addr_loc;
 	cJSON *udp_port;
 	cJSON *app_name, *app_version;
@@ -1141,6 +1222,7 @@ static int accept_liveupgrade_single(cJSON *client, int *rxerr_map, int rxerr_ma
 	client_heard = cJSON_GetObjectItem(client, "client_heard");
 	lat = cJSON_GetObjectItem(client, "lat");
 	lng = cJSON_GetObjectItem(client, "lng");
+	link = cJSON_GetObjectItem(client, "link");
 	
 	if (!(
 		(fd)
@@ -1206,15 +1288,37 @@ static int accept_liveupgrade_single(cJSON *client, int *rxerr_map, int rxerr_ma
 	
 	hfree(client_addr_s);
 	
+	if ((link) && (link->valuestring) && strcmp(link->valuestring, "is2") == 0) {
+#ifdef USE_IS2
+		c->flags |= CLFLAGS_IS2;
+#else
+		hlog(LOG_ERR, "Live upgrade: Client %s uses IS2, which is not enabled in this build (fd %d)", l->addr_s, l->fd);
+		goto err;
+#endif
+	}
+	
 	if (strcmp(state->valuestring, "connected") == 0) {
 		c->state   = CSTATE_CONNECTED;
-		c->handler_line_in = &incoming_handler;
+
+		/* use the default login handler */
+		if (c->flags & CLFLAGS_IS2) {
+			is2_allocate_obuf(c);
+			c->is2_input_handler = &is2_input_handler;
+		} else
+			c->handler_line_in = &incoming_handler;
+
 		strncpy(c->username, username->valuestring, sizeof(c->username));
 		c->username[sizeof(c->username)-1] = 0;
 		c->username_len = strlen(c->username);
 	} else if (strcmp(state->valuestring, "login") == 0) {
 		c->state   = CSTATE_LOGIN;
-		c->handler_line_in = &login_handler;
+		
+		/* use the default login handler */
+		if (c->flags & CLFLAGS_IS2) {
+			is2_allocate_obuf(c);
+			c->is2_input_handler = &is2_input_handler_login;
+		} else
+			c->handler_line_in = &login_handler;
 	} else {
 		hlog(LOG_ERR, "Live upgrade: Client %s is in invalid state '%s' (fd %d)", l->addr_s, state->valuestring, l->fd);
 		goto err;
@@ -1315,6 +1419,14 @@ static int accept_liveupgrade_single(cJSON *client, int *rxerr_map, int rxerr_ma
 	/* set client socket options, return -1 on serious errors */
 	if (set_client_sockopt(c) != 0)
 		goto err;
+	
+	/* A client which has logged in already gets the options of the rest of
+	 * the connection: it may have been waiting for the peer to acknowledge
+	 * the login on SCTP, and it starts the data at once now. A client
+	 * still logging in gets them when the login is done.
+	 */
+	if (c->state == CSTATE_CONNECTED)
+		set_client_sockopt_post_login(c);
 	
 	/* Add the client to the client list. */
 	int old_fd = clientlist_add(c);
@@ -1515,10 +1627,12 @@ void accept_thread(void *asdf)
 			/* accept liveupgrade clients */
 			if (liveupgrade_status)
 				accept_liveupgrade_accept();
-		} else if (accept_reconfigure_after_tick != 0 && accept_reconfigure_after_tick <= tick) {
-			hlog(LOG_INFO, "Trying to reconfigure listeners due to a previous failure");
-			accept_reconfiguring = 1;
-			accept_reconfigure_after_tick = 0;
+			
+			/* The listener and peer configuration lists have been
+			 * walked: the main thread may now read the next
+			 * configuration, which frees them. */
+			__sync_synchronize();
+			accept_config_applied = accept_reconfigure_generation;
 		}
 		
 		/* check for new connections */
@@ -1598,10 +1712,11 @@ int accept_listener_status(cJSON *listeners, cJSON *totals)
 		cJSON_AddNumberToObject(jl, "fd", l->fd);
 		cJSON_AddNumberToObject(jl, "id", l->id);
 		cJSON_AddStringToObject(jl, "name", l->name);
-		if (l->ai_protocol == IPPROTO_SCTP)
-			cJSON_AddStringToObject(jl, "proto", "sctp");
-		else
-			cJSON_AddStringToObject(jl, "proto", (l->udp) ? "udp" : "tcp");
+		cJSON_AddStringToObject(jl, "proto", listener_proto_str(l));
+		cJSON_AddBoolToObject(jl, "is2", (l->client_flags & CLFLAGS_IS2) ? 1 : 0);
+		/* plaintext port on which the clients can upgrade to IS2 in-band;
+		 * not offered at all in quirks mode or with a fake version */
+		cJSON_AddBoolToObject(jl, "is2_upgrade", ((l->client_flags & CLFLAGS_IS2_UPGRADE) && !quirks_mode && !fake_version) ? 1 : 0);
 		cJSON_AddStringToObject(jl, "addr", l->addr_s);
 		if (l->filter_s)
 			cJSON_AddStringToObject(jl, "filter", l->filter_s);

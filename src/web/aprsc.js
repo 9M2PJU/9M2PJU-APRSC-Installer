@@ -1,12 +1,13 @@
 <!--
 
 // add additional language codes here, in the end of the list:
-var lang_list = ['en', 'fi'];
+var lang_list = ['en', 'fi', 'zh'];
 // and, if necessary, add one new line in the beginning here,
 // for dialect mapping (en_US, en_GB to en):
 var lang_map = {
 	'en_*': 'en',
 	'fi_*': 'fi',
+	'zh_*': 'zh',
 	'*': 'en' // DO NOT remove or change the default mapping to 'en'
 };
 
@@ -30,6 +31,42 @@ function timestr(i)
 	return D.getUTCFullYear() + '-' + lz(D.getUTCMonth()+1) + '-' + lz(D.getUTCDate())
 		+ ' ' + lz(D.getUTCHours()) + ':' + lz(D.getUTCMinutes()) + ':' + lz(D.getUTCSeconds())
 		+ 'z';
+}
+
+/* The loss of an IS2 peer link: the lost frames out of the frames sent,
+ * which is those received plus the lost ones. null when nothing has been
+ * sent. */
+function loss_ratio(lost, rx)
+{
+	var total = (lost || 0) + (rx || 0);
+	if (!total)
+		return null;
+	return lost / total;
+}
+
+/* The same as a percentage, an empty string when nothing has been sent,
+ * so that the column stays blank. */
+function loss_pct(lost, rx)
+{
+	var r = loss_ratio(lost, rx);
+	if (r == null)
+		return '';
+	var pct = r * 100;
+	return pct.toFixed((pct < 10) ? 2 : 1) + '%';
+}
+
+/* The Loss column of the peers table sorts by is2_loss: the recent loss
+ * of the link as a ratio, null until frames have been received or lost
+ * over the recent period, which keeps the column blank until then. */
+function peers_loss(peers)
+{
+	if (!peers)
+		return;
+	for (var i = 0; i < peers.length; i++) {
+		var c = peers[i];
+		c.is2_loss = (c.is2_frames_recent_period != null)
+			? loss_ratio(c.is2_frames_lost_recent, c.is2_frames_rx_recent) : null;
+	}
 }
 
 function dur_str(i)
@@ -162,7 +199,7 @@ var cols_uplinks = [
 
 var cols_peers = [
 	'server_id', 'addr', 'since_last_read',
-	'pkts_tx', 'pkts_rx', 'bytes_tx', 'bytes_rx', 'bytes_rates',
+	'pkts_tx', 'pkts_rx', 'is2_loss', 'bytes_tx', 'bytes_rx', 'bytes_rates',
 	'obuf_q'
 	];
 
@@ -297,6 +334,7 @@ var app = angular.module('aprsc', [ 'pascalprecht.translate', 'graph', 'ngDialog
 			TH_since_last_read: 'Last in',
 			TH_software: 'Software',
 			TH_obuf_q: 'OutQ',
+			TH_is2_loss: 'Loss',
 			
 			TH_port: 'Port',
 			TH_verified: 'Verified',
@@ -342,19 +380,44 @@ var app = angular.module('aprsc', [ 'pascalprecht.translate', 'graph', 'ngDialog
 			RXERR_disallow_srccall: 'Disallowed source callsign (N0CALL or such)',
 			RXERR_disallow_dx: 'DX cluster packet',
 			RXERR_disallow_msg_dst: 'Disallowed message recipient (javaMSG, JAVATITLE, USERLIST...)',
+			RXERR_disallow_igatecall: 'Disallowed igate callsign (DisallowIgateCall)',
+			RXERR_inv_crlf: 'Packet contains a CR or LF character',
+			RXERR_is2_too_old: 'IS2 packet received too long ago (received_time in the past)',
+			RXERR_is2_too_new: 'IS2 packet from the future (received_time ahead of our clock)',
+			RXERR_q_qac_path_not_tcpip: 'Path before qAC is not TCPIP*',
 			
 			ALARM_no_uplink: "Server does not have any uplink connections.",
 			ALARM_packet_drop_hang: "Server has dropped packets due to forward time leaps or hangs caused by resource starvation.",
 			ALARM_packet_drop_future: "Server has dropped packets due to backward time leaps.",
+			ALARM_clock_ahead: "The clock of the server is {{skew}} seconds ahead of the clock of this browser. IS2 packets are dropped when the clocks of servers differ by more than 30 seconds.",
+			ALARM_clock_behind: "The clock of the server is {{skew}} seconds behind the clock of this browser. IS2 packets are dropped when the clocks of servers differ by more than 30 seconds.",
 			
 			CERT_DIALOG_TITLE: '{{ username }} authenticated using a certificate.',
 			CERT_SUBJECT: 'Certificate subject:',
-			CERT_ISSUER: 'Certificate issuer:'
+			CERT_ISSUER: 'Certificate issuer:',
+			
+			TIMING_DIALOG_TITLE: '{{ username }} connection timing',
+			TIMING_CONNECTED: 'Connected:',
+			TIMING_UP: 'Up for:',
+			TIMING_LAST_IN: 'Last input received:',
+			TIMING_AGO: 'ago',
+			TIMING_RTT: 'IS2 ping round-trip time:',
+			TIMING_RTT_AVG: 'ms average',
+			TIMING_RTT_MAX: 'ms maximum',
+			TIMING_RTT_WINDOW: '{{ samples }} pings over the last {{ period }}',
+			TIMING_LOSS: 'IS2 frame loss:',
+			TIMING_LOSS_RECENT: '{{ lost }} of {{ total }} frames ({{ pct }}) over the last {{ period }}',
+			TIMING_LOSS_TOTAL: '{{ lost }} of {{ total }} frames ({{ pct }}) in total',
+			TIMING_LOSS_OTHER: '{{ dupe }} duplicate and {{ late }} late frames'
 			
 		});
 		
 		$translateProvider.useUrlLoader("/strings");
-		$translateProvider.useSanitizeValueStrategy('escape');
+		/* The translations are only shown through {{ }} text bindings,
+		 * which Angular escapes, so the 'escape' strategy escaped them
+		 * twice and a ">" in a string showed up as "&gt;". Escape only
+		 * the parameters interpolated into the strings. */
+		$translateProvider.useSanitizeValueStrategy('escapeParameters');
 		$translateProvider.preferredLanguage('en');
 		$translateProvider.registerAvailableLanguageKeys(lang_list, lang_map).determinePreferredLanguage();
 	}).
@@ -404,13 +467,60 @@ app.controller('aprscc', [ '$scope', '$http', 'graphs', 'ngDialog', '$sce', func
 		return '';
 	};
 	
-	$scope.pkts_rx_dialog = function (c) {
+	/* The client a dialog shows. The status is replaced on every
+	 * refresh, so the selection is looked up again by id and username
+	 * in the new one, and the dialog follows along. */
+	var select_client = function(c) {
 		$scope.sel_c = c;
+		/* The period of the ping samples is rounded to the nearest minute,
+		 * so that the 4m40s to 5m of a full window reads as 5m. */
+		var period = (c.rtt_period > 60) ? Math.round(c.rtt_period / 60) + 'm' : dur_str(c.rtt_period);
+		$scope.sel_rtt = (c.rtt_samples) ? { 'samples': c.rtt_samples, 'period': period } : null;
+		/* the frame loss of an IS2 UDP peer link, likewise */
+		if (c.is2_loss != null) {
+			var lperiod = (c.is2_frames_recent_period > 60) ? Math.round(c.is2_frames_recent_period / 60) + 'm' : dur_str(c.is2_frames_recent_period);
+			$scope.sel_loss = {
+				'recent': { 'lost': c.is2_frames_lost_recent, 'total': c.is2_frames_rx_recent + c.is2_frames_lost_recent,
+					'pct': loss_pct(c.is2_frames_lost_recent, c.is2_frames_rx_recent), 'period': lperiod },
+				'total': { 'lost': c.is2_frames_lost, 'total': c.is2_frames_rx + c.is2_frames_lost,
+					'pct': loss_pct(c.is2_frames_lost, c.is2_frames_rx) },
+				'other': { 'dupe': c.is2_frames_dupe, 'late': c.is2_frames_late }
+			};
+		} else {
+			$scope.sel_loss = null;
+		}
+	};
+	
+	$scope.loss_pct = loss_pct;
+	
+	var select_client_refresh = function(d) {
+		var old = $scope.sel_c;
+		if (!old)
+			return;
+		var lists = [ d.clients, d.uplinks, d.peers ];
+		for (var l in lists) {
+			for (var i in lists[l]) {
+				var c = lists[l][i];
+				if (c.id == old.id && c.username == old.username) {
+					select_client(c);
+					return;
+				}
+			}
+		}
+	};
+	
+	$scope.pkts_rx_dialog = function (c) {
+		select_client(c);
 		ngDialog.open({ template: 'pkts_rx_dialog', className: 'ngdialog-theme-plain', scope: $scope });
 	};
 	
+	$scope.timing_dialog = function (c) {
+		select_client(c);
+		ngDialog.open({ template: 'timing_dialog', className: 'ngdialog-theme-plain', scope: $scope });
+	};
+	
 	$scope.client_cert_dialog = function (c) {
-		$scope.sel_c = c;
+		select_client(c);
 		ngDialog.open({ template: 'client_cert_dialog', className: 'ngdialog-theme-plain', scope: $scope });
 	};
 	
@@ -493,6 +603,41 @@ app.controller('aprscc', [ '$scope', '$http', 'graphs', 'ngDialog', '$sce', func
 		$scope.options = o;
 	}
 	
+	/* Compare the server's wall clock, time_now in the status, with the
+	 * clock of the browser, and add an alarm to the status if they differ
+	 * by too much: the server drops IS2 packets stamped more than 30
+	 * seconds from its clock, and a server with a clock off by that much
+	 * loses its traffic. The status is cached by the server for a couple
+	 * of seconds, so a few seconds of difference is normal.
+	 *
+	 * The comparison is only valid for a status fetched just now. When the
+	 * browser was suspended while a fetch was in flight, the response is
+	 * handled after the resume, with a clock which has moved on by hours
+	 * while the time_now in the response has not. Such a late response is
+	 * not compared.
+	 */
+	var clock_skew_limit = 10;
+	var clock_skew_fetch_limit = 20000; /* ms, less than the fetch timeout */
+	
+	var clock_skew_check = function(d, started) {
+		if (!d.server || !d.server.time_now)
+			return;
+		
+		if (Date.now() - started > clock_skew_fetch_limit)
+			return;
+		
+		var skew = Math.round(d.server.time_now - Date.now() / 1000);
+		if (Math.abs(skew) <= clock_skew_limit)
+			return;
+		
+		if (!d.alarms)
+			d.alarms = [];
+		d.alarms.push({
+			'err': (skew > 0) ? 'clock_ahead' : 'clock_behind',
+			'skew': Math.abs(skew)
+		});
+	};
+	
 	/* Ajax updates */
 	
 	var full_load = function($scope, $http) {
@@ -500,10 +645,15 @@ app.controller('aprscc', [ '$scope', '$http', 'graphs', 'ngDialog', '$sce', func
 			'timeout': 35000
 		};
 		
+		var started = Date.now();
+		
 		$http({ method: 'GET', url: '/status.json', config: config}).then(function successCallback(r) {
 			console.log('status.json received: ' + r.status);
 			
 			var d = r.data;
+			
+			clock_skew_check(d, started);
+			peers_loss(d.peers);
 			
 			if ($scope.status) {
 				d.tick_dif = d.server.tick_now - $scope.status.server.tick_now;
@@ -515,6 +665,7 @@ app.controller('aprscc', [ '$scope', '$http', 'graphs', 'ngDialog', '$sce', func
 			
 			$scope.status_prev = $scope.status;
 			$scope.status = d;
+			select_client_refresh(d);
 			$scope.uierror = null;
 			
 			if (d['status_options'] != options_s) {

@@ -11,6 +11,7 @@ dnl
 dnl Process this file with autoconf to produce a configure script.
 AC_INIT
 AC_CONFIG_SRCDIR([aprsc.c])
+AC_CONFIG_MACRO_DIRS([m4])
 
 dnl For automake
 VERSION="`cat VERSION`"
@@ -51,6 +52,20 @@ AC_ARG_ENABLE([static-libevent],
 	[link against static libevent.a @<:@default=do not@:>@])],
 	[static_libevent=$enableval],
 	[])
+
+dnl IS2 is work in progress, but enabled by default
+AC_ARG_ENABLE([is2],
+	[AS_HELP_STRING([--disable-is2],
+	[do not build the work in progress IS2 protocol])],
+	[enable_is2=$enableval],
+	[enable_is2=yes])
+AS_IF([test "x$enable_is2" = "xyes"],
+	[AC_DEFINE([USE_IS2], [1], [Enable the IS2 Protocol Buffers protocol])])
+
+dnl Check for Protocol Buffers
+AC_SUBST(LIBPROTOBUFC)
+AC_CHECK_LIB(protobuf-c,protobuf_c_message_pack,[LIBPROTOBUFC="-lprotobuf-c"],[AC_MSG_ERROR([libprotobuf-c not found])])
+AC_CHECK_HEADER([google/protobuf-c/protobuf-c.h],,[AC_MSG_ERROR([protobuf-c.h header not found - remember to install the development package too])])
 
 dnl Check for libevent
 AC_CHECK_HEADER([event2/event.h],,[AC_MSG_ERROR([libevent2 header not found - remember to install the development package too])])
@@ -269,18 +284,105 @@ if test "$ac_cv_search_deflate" = "-lz"; then
   LIBZ="-lz"
 fi
 
-dnl Check for openssl
-AC_CHECK_HEADERS([openssl/ssl.h])
-AC_SEARCH_LIBS(TLSv1_server_method, ssl, AC_DEFINE(HAVE_TLSV1_SERVER_METHOD, 1, [OpenSSL 0.9.7 or later]))
-AC_SEARCH_LIBS(X509_free, crypto, AC_DEFINE(HAVE_X509_FREE, 1, [OpenSSL 0.9.7 or later]))
-AC_SUBST(LIBSSL)
-AC_SUBST(LIBCRYPTO)
-
-if test "$ac_cv_search_TLSv1_server_method" = "-lssl"; then
-  LIBSSL="-lssl"
+dnl Check for openssl. OPENSSL_CFLAGS and OPENSSL_LIBS can be given on the
+dnl command line if it is installed in an unusual place.
+AC_ARG_VAR([OPENSSL_CFLAGS], [C compiler flags for OpenSSL])
+AC_ARG_VAR([OPENSSL_LIBS], [linker flags for OpenSSL, default -lssl -lcrypto])
+if test "x$OPENSSL_LIBS" = "x"; then
+  OPENSSL_LIBS="-lssl -lcrypto"
 fi
-if test "$ac_cv_search_X509_free" = "-lcrypto"; then
-  LIBCRYPTO="-lcrypto"
+
+t_oldCFLAGS="$CFLAGS"
+t_oldLIBS="$LIBS"
+CFLAGS="$CFLAGS $OPENSSL_CFLAGS"
+LIBS="$OPENSSL_LIBS $LIBS"
+
+AC_MSG_CHECKING([for OpenSSL >= 1.1.1])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <openssl/ssl.h>
+#if OPENSSL_VERSION_NUMBER < 0x10101000L
+#error OpenSSL too old
+#endif]], [[SSL_CTX_free(SSL_CTX_new(TLS_method()));]])],
+  [AC_MSG_RESULT([yes])],
+  [AC_MSG_RESULT([no])
+   AC_MSG_ERROR([OpenSSL 1.1.1 or higher is required (libssl-dev or openssl-devel)])])
+
+AC_MSG_CHECKING([for OpenSSL >= 3.0.0])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#error OpenSSL older than 3
+#endif]], [[]])],
+  [AC_MSG_RESULT([yes])
+   AC_DEFINE([HAVE_OPENSSL_3], [1], [Define if OpenSSL 3.0.0 or higher is available])],
+  [AC_MSG_RESULT([no])])
+
+CFLAGS="$t_oldCFLAGS"
+LIBS="$t_oldLIBS"
+
+dnl Compiler and linker hardening flags. Not all compilers, linkers and
+dnl targets support all of them (older gcc, clang on macOS, non-x86 CPUs),
+dnl so each flag is probed and only used if it produces no errors or
+dnl warnings. They are checked last so that they do not affect the other
+dnl configure tests.
+dnl See https://best.openssf.org/Compiler-Hardening-Guides/Compiler-Options-Hardening-Guide-for-C-and-C++.html
+AC_ARG_ENABLE([hardening],
+	[AS_HELP_STRING([--disable-hardening],
+	[do not build with compiler and linker hardening flags])],
+	[enable_hardening=$enableval],
+	[enable_hardening=yes])
+
+AC_SUBST(HARDEN_CFLAGS)
+AC_SUBST(HARDEN_LDFLAGS)
+
+AC_DEFUN([APRSC_CHECK_HARDEN_CFLAG], [
+  AC_MSG_CHECKING([whether the compiler accepts $1])
+  t_oldCFLAGS="$CFLAGS"
+  CFLAGS="$CFLAGS $HARDEN_CFLAGS $1"
+  AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <string.h>]], [[]])],
+    [AC_MSG_RESULT([yes])
+     HARDEN_CFLAGS="$HARDEN_CFLAGS $1"],
+    [AC_MSG_RESULT([no])])
+  CFLAGS="$t_oldCFLAGS"
+])
+
+AC_DEFUN([APRSC_CHECK_HARDEN_LDFLAG], [
+  AC_MSG_CHECKING([whether the linker accepts $1])
+  t_oldCFLAGS="$CFLAGS"
+  t_oldLDFLAGS="$LDFLAGS"
+  CFLAGS="$CFLAGS $HARDEN_CFLAGS"
+  LDFLAGS="$LDFLAGS $HARDEN_LDFLAGS $1"
+  AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+    [AC_MSG_RESULT([yes])
+     HARDEN_LDFLAGS="$HARDEN_LDFLAGS $1"],
+    [AC_MSG_RESULT([no])])
+  CFLAGS="$t_oldCFLAGS"
+  LDFLAGS="$t_oldLDFLAGS"
+])
+
+if test "x$enable_hardening" = "xyes"; then
+  dnl Any output on stderr (such as an "unused argument" or "ignored option"
+  dnl warning) makes a check fail.
+  t_oldWerror="$ac_c_werror_flag"
+  ac_c_werror_flag=yes
+
+  for flag in -Wformat -Wformat=2 -Wimplicit-fallthrough \
+      -Werror=format-security \
+      "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3" \
+      -fstrict-flex-arrays=3 -fstack-clash-protection \
+      -fstack-protector-strong \
+      -fcf-protection=full -mbranch-protection=standard \
+      -fno-delete-null-pointer-checks -fno-strict-overflow \
+      -fno-strict-aliasing -ftrivial-auto-var-init=zero \
+      -fexceptions -fPIE; do
+    APRSC_CHECK_HARDEN_CFLAG([$flag])
+  done
+
+  for flag in -pie -Wl,-z,nodlopen -Wl,-z,noexecstack \
+      -Wl,-z,relro -Wl,-z,now \
+      -Wl,--as-needed -Wl,--no-copy-dt-needed-entries; do
+    APRSC_CHECK_HARDEN_LDFLAG([$flag])
+  done
+
+  ac_c_werror_flag="$t_oldWerror"
 fi
 
 dnl Output files
