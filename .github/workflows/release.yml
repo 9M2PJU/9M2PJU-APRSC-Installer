@@ -135,9 +135,12 @@ jobs:
                     systemd rpm-build libevent-devel openssl-devel \
                     libcap-devel zlib-devel lksctp-tools-devel \
                     protobuf-c-devel protobuf-c"
-              # EL9 (AlmaLinux) ships no protobuf-c in its base repos, so pull
-              # in EPEL; on Fedora this is harmless and already available.
-              dnf install -y epel-release || true
+              # On EL9 (AlmaLinux, Rocky) protobuf-c-devel and the protoc-c
+              # compiler live in CRB, not in BaseOS/AppStream. Enable CRB.
+              # Fedora has no crb repo, so the command fails there and the
+              # || true keeps the Fedora jobs working.
+              dnf install -y dnf-plugins-core || true
+              dnf config-manager --set-enabled crb >/dev/null 2>&1 || true
               dnf install -y $PKGS
               # Generate the spec from the template, substituting @VERSION@.
               sed "s/@VERSION@/'"$VERSION"'/g" src/rpm/aprsc.spec.in > aprsc.spec
