@@ -173,7 +173,8 @@ install_source() {
 				apt-get update -qq
 				DEBIAN_FRONTEND=noninteractive apt-get install -y \
 					gcc make autoconf automake libtool \
-					libevent-dev libssl-dev libcap-dev zlib1g-dev libsctp-dev
+					libevent-dev libssl-dev libcap-dev zlib1g-dev libsctp-dev \
+					libprotobuf-c-dev protobuf-c-compiler
 			elif have dnf; then
 				dnf install -y \
 					@development-tools gcc make autoconf automake libtool \
@@ -181,18 +182,19 @@ install_source() {
 					lksctp-tools-devel protobuf-c-compiler protobuf-c-devel
 			elif have apk; then
 				apk add --no-cache gcc g++ make autoconf automake libtool \
-					libevent-dev openssl-dev libcap-dev zlib-dev
+					libevent-dev openssl-dev libcap-dev zlib-dev \
+					protobuf-c-dev protobuf-c
 			elif have pacman; then
-				pacman -Sy --noconfirm base-devel libevent openssl libcap zlib
+				pacman -Sy --noconfirm base-devel libevent openssl libcap zlib protobuf-c
 			else
-				err "no supported package manager found - please install build dependencies manually (gcc, make, autoconf, automake, libtool, libevent2, openssl, zlib) and re-run"
+				err "no supported package manager found - please install build dependencies manually (gcc, make, autoconf, automake, libtool, libevent2, openssl, zlib, protobuf-c) and re-run"
 			fi
 			;;
 		FreeBSD)
 			if have pkg; then
-				pkg install -y gcc gmake autoconf automake libevent2 openssl
+				pkg install -y gcc gmake autoconf automake libevent2 openssl protobuf-c
 			else
-				err "pkg(8) not found - please install ports/pkg and the build dependencies (gcc, gmake, autoconf, automake, libevent2, openssl) manually"
+				err "pkg(8) not found - please install ports/pkg and the build dependencies (gcc, gmake, autoconf, automake, libevent2, openssl, protobuf-c) manually"
 			fi
 			# libevent2 from ports lives under /usr/local.
 			export CFLAGS="-I/usr/local/include"
@@ -203,14 +205,14 @@ install_source() {
 		Darwin)
 			# macOS: need libevent2 + openssl from Homebrew or MacPorts.
 			if have brew; then
-				brew install libevent openssl@3
+				brew install libevent openssl@3 protobuf-c
 				# Homebrew installs into /opt/homebrew on Apple Silicon,
 				# /usr/local on Intel.
 				BREW_PREFIX="$(brew --prefix)"
 				export CFLAGS="-I${BREW_PREFIX}/include"
 				export LDFLAGS="-L${BREW_PREFIX}/lib"
 			elif have port; then
-				port install libevent2 openssl3
+				port install libevent2 openssl3 protobuf-c
 				export CFLAGS="-I/opt/local/include"
 				export LDFLAGS="-L/opt/local/lib"
 			else
@@ -223,8 +225,9 @@ install_source() {
 	esac
 
 	# Configure, build, install.
-	# --disable-is2 keeps parity with the published container images and
-	# avoids a protobuf-c build dependency (see AGENTS-9M2PJU.md).
+	# --disable-is2 keeps parity with the published container images. It is
+	# a runtime toggle only: upstream still needs protobuf-c to build, which
+	# is why it is in the dependency lists above (see AGENTS-9M2PJU.md).
 	./configure --disable-is2
 	${MAKE:-make} -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
 	${MAKE:-make} install

@@ -84,7 +84,7 @@ This fork adds the following on top of upstream `hessu/aprsc`:
 | **AUR packages** | `aprsc-9m2pju-git` and `aprsc-9m2pju-bin` published on the AUR. |
 | **Snap** | `snap/snapcraft.yaml` ships aprsc under strict confinement with `layout:` remapping of `/opt/aprsc/*`. |
 | **Fork identification** | Version string customized to `aprsc 3.0.2-9M2PJU` via `src/version_branch.h` for easy identification in CLI, login banners, and status pages. |
-| **IS2 disabled by default** | Upstream 3.0.0 added IS2, its inter-server protocol. The fork builds every artifact with `--disable-is2`, which keeps behaviour identical to 2.1.x and avoids a protobuf-c build dependency. See [AGENTS-9M2PJU.md](AGENTS-9M2PJU.md) to turn it on. |
+| **IS2 disabled by default** | Upstream 3.0.0 added IS2, its inter-server protocol. The fork builds every artifact with `--disable-is2`, which keeps behaviour identical to 2.1.x so the protocol stays inactive at runtime. Note that upstream still compiles and links the IS2 protocol-buffers objects, so protobuf-c remains a build dependency. See [AGENTS-9M2PJU.md](AGENTS-9M2PJU.md) to turn IS2 on. |
 | **Documentation refresh** | Tested-platforms list updated, CentOS → Fedora, macOS version mislabel fixed, one-liner install section added. |
 | **Sync-safe fork** | Only `README.md` and `doc/*.md` are modified upstream files; all other fork additions are new files that cannot conflict. The RPM spec is patched at build time via `sed`. |
 

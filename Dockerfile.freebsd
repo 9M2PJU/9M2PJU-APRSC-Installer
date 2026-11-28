@@ -20,7 +20,7 @@ FROM ghcr.io/freebsd/freebsd-runtime:14.3 AS builder
 # Install build dependencies via pkg. libevent2 and openssl live
 # under /usr/local on FreeBSD, so we set CFLAGS/LDFLAGS accordingly.
 RUN pkg install -y \
-        gcc gmake autoconf automake libevent2 openssl \
+        gcc gmake autoconf automake libevent2 openssl protobuf-c \
     && rm -rf /var/cache/pkg/*
 
 ENV CFLAGS="-I/usr/local/include"
@@ -31,8 +31,8 @@ COPY . /src/
 
 # Build aprsc. FreeBSD make is not GNU make - use gmake.
 #
-# --disable-is2: see the note in Dockerfile. Enabling IS2 on FreeBSD would
-# also need the protobuf-c port installed in the builder stage.
+# --disable-is2: see the note in Dockerfile. The protobuf-c port is still
+# a build dependency, because upstream compiles the IS2 buffers regardless.
 RUN cd src \
     && ./configure --disable-is2 \
     && gmake -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 2)" \

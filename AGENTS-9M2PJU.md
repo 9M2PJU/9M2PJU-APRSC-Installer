@@ -95,10 +95,24 @@ IS2 (upstream's inter-server protocol, default since 3.0.0) is deliberately
 - `.github/workflows/release.yml` passes it for the `.deb` and patches it
   into the generated `.rpm` spec
 
-Reasons: it needs `libprotobuf-c` to build, and there is no second aprsc to
-peer with, so it would only add CPU on small hosts.
+Reason: there is no second aprsc to peer with yet, so enabling the protocol
+would only add code paths and CPU on small hosts.
 
-To enable it: drop the flag from the build path you use, install
-`libprotobuf-c-dev` + `protobuf-c-compiler` (builder stage for Docker,
-`protobuf-c-devel` + `protobuf-c` for RPM, `libprotobuf-c-dev` for deb),
-rebuild, then configure `IS2Port`/`PeerGroupKey*` per `doc/IS2.md`.
+Important, and easy to get wrong: `--disable-is2` is a **runtime toggle only**.
+`src/configure.ac` sets the `USE_IS2` define under the flag, but the library
+and header checks, the `aprsis2.pb-c.c` generation and the `-lprotobuf-c` link
+all happen unconditionally. Every build path therefore still installs the
+protobuf-c toolchain:
+
+| Path | Package |
+|------|---------|
+| Dockerfile builder | `libprotobuf-c-dev` + `protobuf-c-compiler` |
+| Dockerfile.freebsd builder | `protobuf-c` (pkg) |
+| tools/install.sh | per distro: apt/apk/snap deps, `protobuf-c` on Arch/FreeBSD/brew/port |
+| snap | build-packages |
+| release.yml .deb | `libprotobuf-c-dev` + `protobuf-c-compiler` |
+| release.yml .rpm | `protobuf-c-devel` + `protobuf-c` |
+
+To enable IS2: drop `--disable-is2` from the path you use, keep the
+protobuf-c packages, rebuild, then configure `IS2Port`/`PeerGroupKey*`
+per `doc/IS2.md`.

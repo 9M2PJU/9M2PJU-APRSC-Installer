@@ -74,6 +74,8 @@ parts:
       - libcap-dev
       - zlib1g-dev
       - libsctp-dev
+      - libprotobuf-c-dev
+      - protobuf-c-compiler
     stage-packages:
       - libevent-2.1-7
       - libssl3
