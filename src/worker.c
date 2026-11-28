@@ -37,7 +37,7 @@
 #include "version.h"
 #include "status.h"
 #include "sctp.h"
-
+#include "aprsis2.h"
 
 time_t now;	/* current time, updated by the main thread, MAY be spun around by NTP */
 time_t tick;	/* monotonous clock, may or may not be wallclock */
@@ -134,7 +134,7 @@ static void port_accounter_reject(struct portaccount_t *p)
 	}
 }
 
-static void port_accounter_add(struct portaccount_t *p)
+void port_accounter_add(struct portaccount_t *p)
 {
 	int i;
 	if (!p) return;
@@ -188,6 +188,49 @@ void port_accounter_drop(struct portaccount_t *p)
 }
 
 /*
+ *	Take and release a reference to a port accounter which is not a
+ *	connection: a UDP socket keeps the accounter of its listener, as
+ *	the socket can outlive the listener.
+ */
+
+static void port_accounter_ref(struct portaccount_t *p)
+{
+	int i;
+	if (!p) return;
+
+	if ((i = pthread_mutex_lock(&p->mutex))) {
+		hlog(LOG_ERR, "port_accounter_ref: could not lock portaccount: %s", strerror(i));
+		return;
+	}
+
+	++ p->refcount;
+
+	if ((i = pthread_mutex_unlock(&p->mutex)))
+		hlog(LOG_ERR, "port_accounter_ref: could not unlock portaccount: %s", strerror(i));
+}
+
+static void port_accounter_unref(struct portaccount_t *p)
+{
+	int i, r;
+	if (!p) return;
+
+	if ((i = pthread_mutex_lock(&p->mutex))) {
+		hlog(LOG_ERR, "port_accounter_unref: could not lock portaccount: %s", strerror(i));
+		return;
+	}
+
+	r = -- p->refcount;
+
+	if ((i = pthread_mutex_unlock(&p->mutex))) {
+		hlog(LOG_ERR, "port_accounter_unref: could not unlock portaccount: %s", strerror(i));
+		return;
+	}
+
+	if (r == 0)
+		hfree(p);
+}
+
+/*
  *	Global and port specific port usage counters
  */
 
@@ -232,9 +275,45 @@ void inbound_connects_account(const int add, struct portaccount_t *p)
 
 /* object alloc/free */
 
+/* take a UDP socket out of its list, called with udpclient_mutex held */
+static void client_udp_unchain(struct client_udp_t *u)
+{
+	if (!u->prevp)
+		return;
+
+	if (u->next)
+		u->next->prevp = u->prevp;
+	*u->prevp = u->next;
+	u->next = NULL;
+	u->prevp = NULL;
+}
+
+/*
+ *	A UDP socket whose listener is removed: the clients which hold it
+ *	keep it until they go, but new clients must not find it.
+ */
+
+void client_udp_unlist(struct client_udp_t *u)
+{
+	int i;
+
+	if (!u) return;
+
+	if ((i = pthread_mutex_lock(& udpclient_mutex ))) {
+		hlog(LOG_ERR, "client_udp_unlist: could not lock udpclient_mutex: %s", strerror(i));
+		return;
+	}
+
+	client_udp_unchain(u);
+
+	if ((i = pthread_mutex_unlock(& udpclient_mutex )))
+		hlog(LOG_ERR, "client_udp_unlist: could not unlock udpclient_mutex: %s", strerror(i));
+}
+
 void client_udp_free(struct client_udp_t *u)
 {
 	int i;
+	struct portaccount_t *pa = NULL;
 
 	if (!u) return;
 
@@ -251,17 +330,26 @@ void client_udp_free(struct client_udp_t *u)
 	if ( u->refcount   == 0 ) {
 		hlog(LOG_DEBUG, "client_udp_free %p port %d FREEING", u, u->portnum);
 		/* Unchain, and destroy.. */
-		if (u->next)
-			u->next->prevp = u->prevp;
-		*u->prevp = u->next;
+		client_udp_unchain(u);
 
 		close(u->fd);
 
+		pa = u->portaccount;
 		hfree(u);
 	}
 
 	if ((i = pthread_mutex_unlock(& udpclient_mutex )))
 		hlog(LOG_ERR, "client_udp_free: could not unlock udpclient_mutex: %s", strerror(i));
+
+	/* the socket's reference to its listener's port accounter */
+	port_accounter_unref(pa);
+}
+
+/* set the port accounter of a UDP socket, which keeps a reference to it */
+void client_udp_set_portaccount(struct client_udp_t *u, struct portaccount_t *p)
+{
+	port_accounter_ref(p);
+	u->portaccount = p;
 }
 
 struct client_udp_t *client_udp_find(struct client_udp_t *root, const int af, const int portnum)
@@ -307,6 +395,7 @@ struct client_udp_t *client_udp_alloc(struct client_udp_t **root, int fd, int po
 	c->fd         = fd;
 	c->refcount   = 1; /* One reference already on creation */
 	c->portnum    = portnum;
+	c->portaccount = NULL;
 
 	/* Add this to special list of UDP sockets */
 	c->next  = *root;
@@ -352,9 +441,10 @@ void client_init(void)
 	client_cells  = cellinit( "clients",
 				  sizeof(struct client_t),
 				  __alignof__(struct client_t), CELLMALLOC_POLICY_FIFO,
-				  4096 /* 4 MB at the time */, 0 /* minfree */ );
-	/* 4 MB arena size -> about 100 clients per single arena
-	   .. with 40 arenas -> 4000 clients max. */
+				  4096 /* 4 MB at the time */, 0 /* minfree */,
+				  0 /* default block limit */ );
+	/* 4 MB arena size -> about 220 clients per single arena
+	   .. with 200 arenas -> about 44000 clients max. */
 #endif
 }
 
@@ -397,11 +487,15 @@ void client_free(struct client_t *c)
 {
 	//hlog(LOG_DEBUG, "client_free %p: fd %d name %s addr_loc %s udpclient %p", c, c->fd, c->username, c->addr_loc, c->udpclient);
 	
+	client_flush_pending_remove(c);
+	
 	if (c->fd >= 0)	 close(c->fd);
 #ifndef FIXED_IOBUFS
 	if (c->ibuf)     hfree(c->ibuf);
 	if (c->obuf)     hfree(c->obuf);
 #endif
+	if (c->is2_obuf)
+		hfree(c->is2_obuf);
 
 	filter_free(c->posdefaultfilters);
 	filter_free(c->negdefaultfilters);
@@ -412,6 +506,9 @@ void client_free(struct client_t *c)
 
 	client_udp_free(c->udpclient);
 	clientlist_remove(c);
+	
+	if (c->corepeer_is2_challenge)
+		hfree(c->corepeer_is2_challenge);
 
 #ifdef USE_SSL
 	if (c->ssl_con)
@@ -508,6 +605,11 @@ int set_client_sockopt(struct client_t *c)
 
 int set_client_sockopt_post_login(struct client_t *c)
 {	
+#ifdef USE_SCTP
+	if (c->ai_protocol == IPPROTO_SCTP)
+		return sctp_set_client_sockopt_post_login(c);
+#endif
+	
 	/* Use TCP_NODELAY for APRS-IS sockets. High delays can cause packets getting past
 	 * the dupe filters.
 	 */
@@ -822,6 +924,22 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 {
 	int pe;
 	
+	/* the last flush below may fail and close the client */
+	if (c->closing)
+		return;
+	c->closing = 1;
+	
+	/* When the server closes the connection, try to send what is left in
+	 * the output buffer first: usually the line which tells the client why
+	 * it is being disconnected. This is tried for a client which was
+	 * waiting for its socket to poll writable, too: the socket may have
+	 * drained since. The write does not block, so what the socket does
+	 * not take now is lost.
+	 */
+	client_flush_pending_remove(c);
+	if (errnum < 0 && c->fd >= 0 && c->obuf_end > c->obuf_start && c->handler_client_writable)
+		c->handler_client_writable(self, c);
+	
 	// TODO: log validation status, ssl status, ssl cert info, tcp/sctp
 	
 	hlog( LOG_INFO, "%s %s %s (%s) closed after %ld s: %s, tx/rx %lld/%lld bytes %lld/%lld pkts, dropped %lld, fd %d, worker %d%s%s%s%s",
@@ -846,15 +964,24 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 			  	);
 			  	
 	if (c->localaccount.rxdrops) {
-		char s[256] = "";
+		char s[1024] = "";
 		int p = 0;
-		int i;
+		int i, n;
 		
 		for (i = 0; i < INERR_BUCKETS; i++) {
 			if (c->localaccount.rxerrs[i]) {
-				p += snprintf(s+p, 256-p-2, "%s%s %lld",
+				/* When the output is truncated, snprintf() returns the
+				 * length it would have taken: do not add that to p,
+				 * the next round would write past the buffer.
+				 */
+				n = snprintf(s+p, sizeof(s)-p, "%s%s %lld",
 					(p == 0) ? "" : ", ",
 					inerr_labels[i], c->localaccount.rxerrs[i]);
+				if (n < 0 || n >= (int)sizeof(s)-p) {
+					s[p] = 0; /* leave the cut one out */
+					break;
+				}
+				p += n;
 			}
 		}
 		
@@ -866,8 +993,9 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 	if (c->xfd) {
 		//hlog(LOG_DEBUG, "client_close: xpoll_remove %p fd %d", c->xfd, c->xfd->fd);
 		xpoll_remove(&self->xp, c->xfd);
+		c->xfd = NULL;
 	}
-	
+
 	/* close */
 	if (c->fd >= 0) {
 		close(c->fd);
@@ -893,6 +1021,8 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 	 */
 	if ((pe = pthread_mutex_lock(&self->clients_mutex)) && pe != EDEADLK) {
 		hlog(LOG_ERR, "client_close(worker %d): could not lock clients_mutex: %s", self->id, strerror(pe));
+		/* the client stays on the list: let a later close try again */
+		c->closing = 0;
 		return;
 	}
 	if (pe == EDEADLK) {
@@ -916,19 +1046,26 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 	/* If this happens to be the uplink, tell the uplink connection
 	 * setup module that the connection has gone away.
 	 */
-	if (c->flags & CLFLAGS_UPLINKPORT && c->state != CSTATE_COREPEER)
+	int is_uplink = (c->flags & CLFLAGS_UPLINKPORT) && c->state != CSTATE_COREPEER;
+	if (is_uplink)
 		uplink_close(c, errnum);
 	
 	if (c->portaccount) {
 		/* If port accounting is done, handle population accounting... */
 		//hlog(LOG_DEBUG, "client_close dropping inbound_connects_account %p", c->portaccount);
-		inbound_connects_account(0, c->portaccount);
+		if (is_uplink)
+			/* An uplink is not an inbound connection: it was never
+			 * counted in inbound_connects, which MaxClients limits,
+			 * so only its own accounter is dropped. */
+			port_accounter_drop(c->portaccount);
+		else
+			inbound_connects_account(0, c->portaccount);
 		c->portaccount = NULL;
 	} else {
 		hlog(LOG_DEBUG, "client_close: has no portaccount");
 	}
 	
-	if (c->udp_port && c->udpclient->portaccount) {
+	if (c->udp_port && c->udpclient && c->udpclient->portaccount) {
 		inbound_connects_account(2, c->udpclient->portaccount); /* udp client count goes down */
 	}
 
@@ -949,19 +1086,24 @@ void client_close(struct worker_t *self, struct client_t *c, int errnum)
 	self->client_count--;
 }
 
+int udp_client_write_packet(struct worker_t *self, struct client_t *c, struct pbuf_t *pb)
+{
+	return udp_client_write(self, c, pb->data, pb->packet_len-2);
+}
+
 int udp_client_write(struct worker_t *self, struct client_t *c, char *p, int len)
 {
 	/* Every packet ends with CRLF, but they are not sent over UDP ! */
 	/* Existing system doesn't send keepalives via UDP.. */
-	int i = sendto( c->udpclient->fd, p, len-2, MSG_DONTWAIT,
+	int i = sendto( c->udpclient->fd, p, len, MSG_DONTWAIT,
 		    &c->udpaddr.sa, c->udpaddrlen );
 		    
 	if (i < 0) {
 		hlog(LOG_ERR, "UDP transmit error to %s udp port %d: %s",
 			c->addr_rem, c->udp_port, strerror(errno));
-	} else if (i != len -2) {
+	} else if (i != len) {
 		hlog(LOG_ERR, "UDP transmit incomplete to %s udp port %d: wrote %d of %d bytes, errno: %s",
-			c->addr_rem, c->udp_port, i, len-2, strerror(errno));
+			c->addr_rem, c->udp_port, i, len, strerror(errno));
 	}
 
 	// hlog( LOG_DEBUG, "UDP from %d to client port %d, sendto rc=%d", c->udpclient->portnum, c->udp_port, i );
@@ -1025,8 +1167,6 @@ int client_buffer_outgoing_data(struct worker_t *self, struct client_t *c, char 
 #ifdef USE_SSL
 static int ssl_client_write(struct worker_t *self, struct client_t *c, char *p, int len)
 {
-	c->obuf_writes++;
-	
 	if (len > 0)
 		clientaccount_add_tx( c, c->ai_protocol, len, 0);
 	
@@ -1036,31 +1176,130 @@ static int ssl_client_write(struct worker_t *self, struct client_t *c, char *p, 
 	if (c->obuf_end > c->obuf_flushsize || ((len == 0) && (c->obuf_end > c->obuf_start)))
 		return ssl_write(self, c);
 	
-	/* tell the poller that we have outgoing data */
-	xpoll_outgoing(&self->xp, c->xfd, 1);
+	/* just buffer: the data of a round goes out in one TLS record at
+	 * the end of the round
+	 */
+	if (c->obuf_end > c->obuf_start)
+		client_flush_pending_add(self, c);
 	
-	/* just buffer */
 	return len;
 }
 #endif
 
-static int tcp_client_write(struct worker_t *self, struct client_t *c, char *p, int len)
+/*
+ *	The clients with output waiting for the end of the worker's round
+ *	are kept in a list, so that worker_flush_pending() only goes through
+ *	the clients which it has something to send to: on a server of many
+ *	filtered clients most get nothing on most rounds.
+ */
+
+void client_flush_pending_add(struct worker_t *self, struct client_t *c)
+{
+	if (c->flush_pending_prevp)
+		return; /* already there */
+	
+	c->flush_pending_next = self->flush_pending;
+	if (c->flush_pending_next)
+		c->flush_pending_next->flush_pending_prevp = &c->flush_pending_next;
+	c->flush_pending_prevp = &self->flush_pending;
+	self->flush_pending = c;
+}
+
+void client_flush_pending_remove(struct client_t *c)
+{
+	if (!c->flush_pending_prevp)
+		return; /* not there */
+	
+	if (c->flush_pending_next)
+		c->flush_pending_next->flush_pending_prevp = c->flush_pending_prevp;
+	*c->flush_pending_prevp = c->flush_pending_next;
+	c->flush_pending_next = NULL;
+	c->flush_pending_prevp = NULL;
+}
+
+/*
+ *	Write the contents of the output buffer to a TCP socket. If the
+ *	socket does not take it all, the rest is written when the socket
+ *	polls writable again.
+ *
+ *	Returns 0 when something or everything was written, -1 if the socket
+ *	would block, and a value < -2 if the client was destroyed.
+ */
+
+static int tcp_client_flush(struct worker_t *self, struct client_t *c)
 {
 	int i, e;
 	
-	//hlog(LOG_DEBUG, "client_write: %*s\n", len, p);
+	client_flush_pending_remove(c);
 	
-	/* a TCP client with a udp downstream socket? */
-	if (c->udp_port && c->udpclient && len > 0 && *p != '#') {
-		return udp_client_write(self, c, p, len);
+	if (c->obuf_start < c->obuf_end) {
+	write_retry:;
+		i = write(c->fd, c->obuf + c->obuf_start, c->obuf_end - c->obuf_start);
+		if (i < 0) {
+			e = errno;
+			if (e == EINTR)
+				goto write_retry;
+			if (e == EAGAIN || e == EWOULDBLOCK) {
+				/* Kernel's transmit buffer is full (per-socket or some more global resource).
+				 * This happens even with small amounts of data in real world:
+				 * aprsc INFO: Client xx.yy.zz.ff:22823 (XXXXX) closed after 1 s:
+				 *    Resource temporarily unavailable, tx/rx 735/51 bytes 8/0 pkts,
+				 *    dropped 0, fd 59, worker 1 app aprx ver 2.00
+				 */
+				hlog(LOG_DEBUG, "client_write(%s) would block; %s", c->addr_rem, strerror(e));
+				c->obuf_blocked = 1;
+				xpoll_outgoing(&self->xp, c->xfd, 1);
+				return -1;
+			}
+			if (e == EPIPE) {
+				/* Remote socket closed.. */
+				hlog(LOG_DEBUG, "client_write(%s) fails EPIPE; disconnecting; %s", c->addr_rem, strerror(e));
+				// WARNING: This also destroys the client object!
+				client_close(self, c, e);
+				return -9;
+			}
+			hlog(LOG_DEBUG, "client_write(%s) fails; disconnecting; %s", c->addr_rem, strerror(e));
+			client_close(self, c, e);
+			return -11;
+		}
+		
+		//hlog(LOG_DEBUG, "client_write(%s) wrote %d", c->addr_rem, i);
+		if (i > 0) {
+			c->obuf_start += i;
+			c->obuf_wtime = tick;
+		}
 	}
 	
-	/* Count the number of writes towards this client,  the keepalive
-	   manager monitors this counter to determine if the socket should be
-	   kept in BUFFERED mode, or written immediately every time.
-	   Buffer flushing is done every KEEPALIVE_POLL_FREQ (2) seconds.
-	*/
-	c->obuf_writes++;
+	/* All done ? */
+	if (c->obuf_start >= c->obuf_end) {
+		//hlog(LOG_DEBUG, "client_write(%s) obuf empty", c->addr_rem);
+		c->obuf_start = 0;
+		c->obuf_end   = 0;
+		if (c->obuf_blocked) {
+			c->obuf_blocked = 0;
+			xpoll_outgoing(&self->xp, c->xfd, 0);
+		}
+		return 0;
+	}
+	
+	/* tell the poller that we have outgoing data */
+	c->obuf_blocked = 1;
+	xpoll_outgoing(&self->xp, c->xfd, 1);
+	
+	return 0;
+}
+
+/*
+ *	Put data in the output buffer of a TCP client. It is written to the
+ *	socket at the end of the worker's round, so that everything a round
+ *	produces for a client goes out with a single system call. If the
+ *	buffer fills up over the flush size before that, or the caller asks
+ *	for a flush with len=0, it is written right away.
+ */
+
+static int tcp_client_write(struct worker_t *self, struct client_t *c, char *p, int len)
+{
+	//hlog(LOG_DEBUG, "client_write: %*s\n", len, p);
 	
 	if (len > 0) {
 		/* Here, we only increment the bytes counter. Packets counter
@@ -1073,59 +1312,58 @@ static int tcp_client_write(struct worker_t *self, struct client_t *c, char *p, 
 	if (client_buffer_outgoing_data(self, c, p, len) == -12)
 		return -12;
 	
-	/* Is it over the flush size ? */
-	if (c->obuf_end > c->obuf_flushsize || ((len == 0) && (c->obuf_end > c->obuf_start))) {
-		/* TODO: move this code to client_try_write and call it */
-		
-		/*if (c->obuf_end > c->obuf_flushsize)
-		 *	hlog(LOG_DEBUG, "flushing fd %d since obuf_end %d > %d", c->fd, c->obuf_end, c->obuf_flushsize);
-		 */
-	write_retry_2:;
-		i = write(c->fd, c->obuf + c->obuf_start, c->obuf_end - c->obuf_start);
-		e = errno;
-		if (i < 0 && e == EINTR)
-			goto write_retry_2;
-		if (i < 0 && e == EPIPE) {
-			/* Remote socket closed.. */
-			hlog(LOG_DEBUG, "client_write(%s) fails/2 EPIPE; disconnecting; %s", c->addr_rem, strerror(e));
-			// WARNING: This also destroys the client object!
-			client_close(self, c, e);
-			return -9;
-		}
-		if (i < 0 && (e == EAGAIN || e == EWOULDBLOCK)) {
-			/* Kernel's transmit buffer is full (per-socket or some more global resource).
-			 * This happens even with small amounts of data in real world:
-			 * aprsc INFO: Client xx.yy.zz.ff:22823 (XXXXX) closed after 1 s:
-			 *    Resource temporarily unavailable, tx/rx 735/51 bytes 8/0 pkts,
-			 *    dropped 0, fd 59, worker 1 app aprx ver 2.00
-			 */
-			hlog(LOG_DEBUG, "client_write(%s) fails/2c; %s", c->addr_rem, strerror(e));
-			return -1;
-		}
-		if (i < 0 && len != 0) {
-			hlog(LOG_DEBUG, "client_write(%s) fails/2d; disconnecting; %s", c->addr_rem, strerror(e));
-			client_close(self, c, e);
-			return -11;
-		}
-		if (i > 0) {
-			//hlog(LOG_DEBUG, "client_write(%s) wrote %d", c->addr_rem, i);
-			c->obuf_start += i;
-			c->obuf_wtime = tick;
-		}
-	}
+	if (c->obuf_end == c->obuf_start)
+		return len; /* nothing to write */
 	
-	/* All done ? */
-	if (c->obuf_start >= c->obuf_end) {
-		//hlog(LOG_DEBUG, "client_write(%s) obuf empty", c->addr_rem);
-		c->obuf_start = 0;
-		c->obuf_end   = 0;
+	if (len == 0) {
+		/* a flush was asked for */
+		int r = tcp_client_flush(self, c);
+		if (r < -2)
+			return r;
 		return len;
 	}
-
-	/* tell the poller that we have outgoing data */
-	xpoll_outgoing(&self->xp, c->xfd, 1);
 	
-	return len; 
+	/* The socket is full: the data waits in the buffer until it polls
+	 * writable, there is no use trying before that.
+	 */
+	if (c->obuf_blocked)
+		return len;
+	
+	/* Is it over the flush size ? */
+	if (c->obuf_end > c->obuf_flushsize) {
+		int r = tcp_client_flush(self, c);
+		if (r < -2)
+			return r;
+		return len;
+	}
+	
+	/* flush at the end of the round */
+	client_flush_pending_add(self, c);
+	
+	return len;
+}
+
+static int aprsis_write_packet(struct worker_t *self, struct client_t *c, struct pbuf_t *pb)
+{
+	if (pb->flags & F_DUPE) {
+		char dupe_sendbuf[PACKETLEN_MAX+7];
+		memcpy(dupe_sendbuf, "dup\t", 4);
+		memcpy(dupe_sendbuf + 4, pb->data, pb->packet_len);
+		int dupe_len = pb->packet_len + 4;
+		/* a TCP client with a udp downstream socket? */
+		if (c->udp_port && c->udpclient) {
+			return udp_client_write(self, c, dupe_sendbuf, dupe_len - 2);
+		}
+
+		return c->write(self, c, dupe_sendbuf, dupe_len);
+	}
+	
+	/* a TCP client with a udp downstream socket? */
+	if (c->udp_port && c->udpclient) {
+		return udp_client_write_packet(self, c, pb);
+	}
+
+	return c->write(self, c, pb->data, pb->packet_len);
 }
 
 /*
@@ -1195,6 +1433,16 @@ static int handle_corepeer_readable(struct worker_t *self, struct client_t *c)
 		return 0;
 	}
 	
+	/* With MSG_TRUNC, Linux returns the real length of the datagram even when
+	 * it did not fit in the buffer. The handlers below trust the length, so
+	 * such a datagram must not be passed on - a real peer never sends one.
+	 */
+	if (r > c->ibuf_size-1) {
+		hlog( LOG_INFO, "recv: Dropped oversized datagram of %d bytes (buffer %d) from corepeer UDP socket fd %d",
+			r, c->ibuf_size-1, c->udpclient->fd);
+		return 0;
+	}
+
 	// Figure the correct client/peer based on the remote IP address.
 	for (i = 0; i < worker_corepeer_client_count; i++) {
 		rc = worker_corepeer_clients[i];
@@ -1223,7 +1471,7 @@ static int handle_corepeer_readable(struct worker_t *self, struct client_t *c)
 	
 	if (i == worker_corepeer_client_count || !rc) {
 		addrs = strsockaddr(&addr.sa, addrlen);
-		hlog(LOG_INFO, "recv: Received UDP peergroup packet from unknown peer address %s: %*s", addrs, r, c->ibuf);
+		hlog_packet(LOG_INFO, c->ibuf, r, "recv: Received UDP peergroup packet from unknown peer address %s: ", addrs);
 		hfree(addrs);
 		return 0;
 	}
@@ -1236,9 +1484,35 @@ static int handle_corepeer_readable(struct worker_t *self, struct client_t *c)
 	clientaccount_add_rx(rc, IPPROTO_UDP, r, 0, 0, 0); /* Account byte count. incoming_handler() will account packets. */
 	rc->last_read = tick;
 	
+	/* c is the peer whose xfd polls the shared UDP socket and owns the
+	 * input buffer, rc is the peer which sent this datagram.
+	 */
+#ifdef USE_IS2
+	if (r >= IS2_COREPEER_CONTROL_PREFIX_LEN && memcmp(c->ibuf, IS2_COREPEER_CONTROL_PREFIX, IS2_COREPEER_CONTROL_PREFIX_LEN) == 0) {
+		is2_corepeer_control_in(self, rc, c->ibuf, r);
+		return 0;
+	}
+#endif
+	
+	if (rc->corepeer_is2) {
+		is2_corepeer_deframe_input(self, rc, c->ibuf, r);
+		return 0;
+	}
+	
+	/* An IS2 frame from a peer which is in the plain mode here: the peer
+	 * is still in IS2 mode after this side fell back, or this side has
+	 * restarted. The handshake sorts it out shortly; the frame is not a
+	 * packet and is not parsed as one, but counted as a rejected frame. */
+	if (r > 0 && c->ibuf[0] == STX) {
+		hlog_packet(LOG_DEBUG, c->ibuf, r, "%s/%s: IS2 UDP: IS2 frame from a peer in plain mode, dropped: ", rc->addr_rem, rc->username);
+#ifdef USE_IS2
+		is2_corepeer_plain_frame_rejected(rc);
+#endif
+		return 0;
+	}
+	
 	/* Ignore CRs and LFs in UDP input packet - the current core peer system puts 1 APRS packet in each
 	 * UDP frame.
-	 * TODO: consider processing multiple packets from an UDP frame, split up by CRLF.
 	 */
 	for (i = 0; i < r; i++) {
 		if (c->ibuf[i] == '\r' || c->ibuf[i] == '\n') {
@@ -1256,22 +1530,21 @@ static int handle_corepeer_readable(struct worker_t *self, struct client_t *c)
  *	Consume CRLF-separated data from an APRSIS stream input buffer
  */
  
-static int deframe_aprsis_input_lines(struct worker_t *self, struct client_t *c)
-{	
-	int i = 0;
-	int row_start = 0;
+static int deframe_aprsis_input_lines(struct worker_t *self, struct client_t *c, int start_at)
+{
+	int i;
 	char *ibuf = c->ibuf;
 	
 	/* parse out rows ending in CR and/or LF and pass them to the handler
 	 * without the CRLF (we accept either CR or LF or both, but make sure
-	 * to always output CRLF
+	 * to always output CRLF)
 	 */
-	for (i = 0; i < c->ibuf_end; i++) {
+	for (i = start_at; i < c->ibuf_end; i++) {
 		if (ibuf[i] == '\r' || ibuf[i] == '\n') {
 			/* found EOL - if the line is not empty, feed it forward */
-			if (i - row_start > 0) {
+			if (i - start_at > 0) {
 				/* NOTE: handler call CAN destroy the c-> object ! */
-				if (c->handler_line_in(self, c, c->ai_protocol, ibuf + row_start, i - row_start) < 0)
+				if (c->handler_line_in(self, c, c->ai_protocol, ibuf + start_at, i - start_at) < 0)
 					return -1;
 			}
 			
@@ -1281,11 +1554,20 @@ static int deframe_aprsis_input_lines(struct worker_t *self, struct client_t *c)
 			/* skip the rest of EOL */
 			while (i < c->ibuf_end && (ibuf[i] == '\r' || ibuf[i] == '\n'))
 				i++;
-			row_start = i;
+			start_at = i;
+			
+			/* the line handler may have switched the protocol, and with
+			 * it the deframer: let the new one consume the rest. Do not
+			 * recurse otherwise, the worker thread's stack is small and
+			 * a buffer full of short lines would exhaust it.
+			 */
+			if (c->handler_consume_input != &deframe_aprsis_input_lines)
+				return c->handler_consume_input(self, c, start_at);
 		}
 	}
 	
-	return row_start;
+	/* return the amount of data consumed */
+	return start_at;
 }
 
 /*
@@ -1305,7 +1587,7 @@ int client_postread(struct worker_t *self, struct client_t *c, int r)
 	
 	c->last_read = tick; /* not simulated time */
 	
-	int consumed = c->handler_consume_input(self, c);
+	int consumed = c->handler_consume_input(self, c, 0);
 	
 	/* the client might have been freed, even */
 	if (consumed == -1)
@@ -1322,8 +1604,6 @@ int client_postread(struct worker_t *self, struct client_t *c, int r)
 	
 	return 0;
 }
-
-
 
 /*
  *	handle an event on an fd
@@ -1363,28 +1643,8 @@ static int handle_client_readable(struct worker_t *self, struct client_t *c)
 
 static int handle_client_writable(struct worker_t *self, struct client_t *c)
 {
-	int r;
-	
-	/* TODO: call client_try_write */
-	r = write(c->fd, c->obuf + c->obuf_start, c->obuf_end - c->obuf_start);
-	if (r < 0) {
-		if (errno == EINTR || errno == EAGAIN) {
-			hlog(LOG_DEBUG, "writable: Would block fd %d (%s): %s", c->fd, c->addr_rem, strerror(errno));
-			return 0;
-		}
-		
-		hlog(LOG_DEBUG, "writable: Error from socket fd %d (%s): %s", c->fd, c->addr_rem, strerror(errno));
-		client_close(self, c, errno);
+	if (tcp_client_flush(self, c) < -2)
 		return -1;
-	}
-	
-	c->obuf_start += r;
-	//hlog(LOG_DEBUG, "writable: %d bytes to socket fd %d (%s) - %d in obuf", r, c->fd, c->addr_rem, c->obuf_end - c->obuf_start);
-	
-	if (c->obuf_start == c->obuf_end) {
-		xpoll_outgoing(&self->xp, c->xfd, 0);
-		c->obuf_start = c->obuf_end = 0;
-	}
 	
 	return 0;
 }
@@ -1404,6 +1664,7 @@ static int handle_client_event(struct xpoll_t *xp, struct xpoll_fd_t *xfd)
 			//hlog(LOG_DEBUG, "client writable: nothing to write on fd %d (%s)", c->fd, c->addr_rem);
 			xpoll_outgoing(&self->xp, c->xfd, 0);
 			c->obuf_start = c->obuf_end = 0;
+			c->obuf_blocked = 0;
 		} else {
 			if (c->handler_client_writable(self, c) < 0)
 				return 0;
@@ -1441,7 +1702,7 @@ static void worker_classify_client(struct worker_t *self, struct client_t *c)
 		//hlog(LOG_DEBUG, "classify_client(worker %d): client fd %d classified readonly", self->id, c->fd);
 		class_next = self->clients_ro;
 		class_prevp = &self->clients_ro;
-	} else if (c->state == CSTATE_COREPEER || (c->flags & CLFLAGS_UPLINKPORT)) {
+	} else if (client_is_server_link(c)) {
 		//hlog(LOG_DEBUG, "classify_client(worker %d): client fd %d classified upstream/peer", self->id, c->fd);
 		class_next = self->clients_ups;
 		class_prevp = &self->clients_ups;
@@ -1466,6 +1727,19 @@ static void worker_classify_client(struct worker_t *self, struct client_t *c)
 }
 
 /*
+ *	Start transmitting data to a client which has logged in: set the
+ *	socket options for the rest of the connection, and classify the client
+ *	and put it in the right list of clients for outgoing data to start
+ *	flowing.
+ */
+
+void worker_client_data_start(struct worker_t *self, struct client_t *c)
+{
+	set_client_sockopt_post_login(c);
+	worker_classify_client(self, c);
+}
+
+/*
  *	Mark the client connected and do whatever processing is needed
  *	to start transmitting data to it.
  */
@@ -1474,12 +1748,17 @@ void worker_mark_client_connected(struct worker_t *self, struct client_t *c)
 {
 	c->state = CSTATE_CONNECTED;
 	
-	set_client_sockopt_post_login(c);
-	
-	/* classify the client and put it in the right list of clients for
-	 * outgoing data to start flowing.
+#ifdef USE_SCTP
+	/* The data after the login is sent unordered on SCTP, and could
+	 * overtake a retransmitted message of the login handshake. Wait until
+	 * the peer has acknowledged all of them: sctp_readable() starts the
+	 * data when the sender dry event arrives.
 	 */
-	worker_classify_client(self, c);
+	if (c->ai_protocol == IPPROTO_SCTP && sctp_wait_sender_dry(c) == 0)
+		return;
+#endif
+	
+	worker_client_data_start(self, c);
 }
 
 /*
@@ -1575,7 +1854,9 @@ static void collect_new_clients(struct worker_t *self)
 				hlog(LOG_DEBUG, "collect_new_clients(worker %d): starting poll for UDP fd %d xfd %p", self->id, c->udpclient->fd, c->xfd);
 			}
 			
+			is2_allocate_obuf(c);
 			c->handler_client_readable = &handle_corepeer_readable;
+			c->write_packet = &udp_client_write_packet;
 			c->write = &udp_client_write;
 			
 			continue;
@@ -1585,8 +1866,12 @@ static void collect_new_clients(struct worker_t *self)
 		c->xfd = xpoll_add(&self->xp, c->fd, (void *)c);
 		hlog(LOG_DEBUG, "collect_new_clients(worker %d): added fd %d to polling list, xfd %p", self->id, c->fd, c->xfd);
 		if (!c->xfd) {
-			/* ouch, out of xfd space */
-			shutdown(c->fd, SHUT_RDWR);
+			/* Ouch, out of xfd space. The client can not be served,
+			 * and has no handlers set up yet: close it here, instead
+			 * of leaving it on the list for the keepalives to find.
+			 */
+			client_close(self, c, ENOMEM);
+			i--; /* don't count it in */
 			continue;
 		}
 		
@@ -1603,16 +1888,24 @@ static void collect_new_clients(struct worker_t *self)
 			c->handler_client_readable = &ssl_readable;
 			c->handler_client_writable = &ssl_writable;
 			c->write = &ssl_client_write;
+			c->obuf_flushsize = c->obuf_size / 2;
 		} else
 #endif
 		{
 			c->handler_client_readable = &handle_client_readable;
 			c->handler_client_writable = &handle_client_writable;
 			c->write = &tcp_client_write;
+			c->obuf_flushsize = c->obuf_size / 2;
 		}
 		
-		c->handler_consume_input = &deframe_aprsis_input_lines;
-
+		if (c->flags & CLFLAGS_IS2) {
+			c->handler_consume_input = &is2_deframe_input;
+			c->write_packet = &is2_write_packet;
+		} else {
+			c->handler_consume_input = &deframe_aprsis_input_lines;
+			c->write_packet = &aprsis_write_packet;
+		}
+		
 		/* The new client may end up destroyed right away, never mind it here.
 		 * We will notice it later and discard the client.
 		 */
@@ -1622,8 +1915,12 @@ static void collect_new_clients(struct worker_t *self)
 		 * In case of a live upgrade, this should maybe be skipped, but
 		 * I'll leave it in for now.
 		 */
-		if (c->flags & CLFLAGS_INPORT)
-			client_printf(self, c, "# %s\r\n", (fake_version) ? fake_version : verstr_aprsis);
+		if (c->flags & CLFLAGS_INPORT) {
+			if (c->flags & CLFLAGS_IS2)
+				is2_out_server_signature(self, c);
+			else
+				client_printf(self, c, "# %s\r\n", (fake_version) ? fake_version : verstr_aprsis);
+		}
 		
 		/* If the write failed immediately, c is already invalid at this point. Don't touch it. */
 	}
@@ -1635,6 +1932,44 @@ static void collect_new_clients(struct worker_t *self)
 	
 	hlog( LOG_DEBUG, "Worker %d accepted %d new clients, %d new connections, now total %d clients",
 	      self->id, i, self->xp.pollfd_used - n, self->client_count );
+}
+
+
+/*
+ *	Send the output which was left waiting in this round of the worker,
+ *	so that the packets which came in the round go out to each client
+ *	together: in one frame to an IS2 client or peer, and with one system
+ *	call (one TLS record, one SCTP message) to a client on a socket of
+ *	its own. Only the clients which have something waiting are gone
+ *	through. A client whose socket is full is not here: it is written to
+ *	when the socket polls writable.
+ */
+
+static void worker_flush_pending(struct worker_t *self)
+{
+	struct client_t *c;
+	
+	/* Take the clients off the list one by one: a flush may destroy
+	 * the client, or other clients, which unlinks them.
+	 */
+	while ((c = self->flush_pending)) {
+		client_flush_pending_remove(c);
+		
+#ifdef USE_IS2
+		if (c->is2_obuf_packets) {
+			/* Close the frame and pass it on: an UDP peer gets it as
+			 * a datagram, and for the others it goes to the output
+			 * buffer, which puts the client back on the list for
+			 * the buffer to be flushed below.
+			 */
+			is2_obuf_flush_client(self, c);
+			continue;
+		}
+#endif
+		
+		if (c->obuf_end > c->obuf_start && c->handler_client_writable)
+			c->handler_client_writable(self, c);
+	}
 }
 
 /* 
@@ -1675,31 +2010,87 @@ static void send_keepalives(struct worker_t *self)
 		// the  c  may get destroyed from underneath of ourselves!
 		cnext = c->next;
 
-		/* No keepalives on PEER links.. */
-		if ( c->state == CSTATE_COREPEER )
+		/* No keepalives on plain PEER links.. */
+		if ( c->state == CSTATE_COREPEER ) {
+#ifdef USE_IS2
+			/* min/max limits for retry timer exponential backoff */
+			if (c->next_is2_peer_interval < COREPEER_IS2_PROPOSE_T_MIN)
+				c->next_is2_peer_interval = COREPEER_IS2_PROPOSE_T_MIN;
+			if (c->next_is2_peer_interval > COREPEER_IS2_PROPOSE_T_MAX)
+				c->next_is2_peer_interval = COREPEER_IS2_PROPOSE_T_MAX;
+			
+			/* An IS2 peer link is pinged like the other IS2 links, and
+			 * falls back to the plain protocol when the replies stop.
+			 * The proposal below then goes out on this same pass. */
+			if (c->corepeer_is2) {
+				is2_corepeer_loss_sample(c);
+				if (tick - c->ping_reply_tick > IS2_COREPEER_PING_FAIL) {
+					is2_corepeer_downgrade(self, c);
+				} else if (c->keepalive <= tick || c->keepalive > tick + keepalive_interval) {
+					c->keepalive = tick + keepalive_interval;
+					if (is2_out_ping(self, c) < -2)
+						continue; // destroyed
+				}
+			}
+			
+			if (!c->corepeer_is2 && is2_corepeer_enabled() && (c->next_is2_peer_offer < tick || c->next_is2_peer_offer > tick + COREPEER_IS2_PROPOSE_T_MAX*2)) {
+				c->next_is2_peer_offer = tick + c->next_is2_peer_interval + random() % 5;
+				c->next_is2_peer_interval *= 2;
+				
+				is2_corepeer_propose(self, c);
+			}
+			
+			if (c->corepeer_is2 && (c->next_is2_peer_offer < tick || c->next_is2_peer_offer > tick + COREPEER_IS2_PROPOSE_T_MAX*2)) {
+				c->next_is2_peer_offer = tick + COREPEER_IS2_PROPOSE_T_MAX + random() % 5;
+				is2_corepeer_propose(self, c);
+			}
+			if (c->corepeer_is2 && c->is2_obuf_packets) {
+				if (is2_corepeer_obuf_flush(self, c) < 0)
+					continue;
+			}
+#endif
+			
 			continue;
+		}
 		
 		/* is it time to clean up? */
 		if (c->cleanup <= tick || c->cleanup > tick + 120+120) {
 			c->cleanup = tick + 120;
 			client_heard_expire(c);
 		}
-		
+
+#ifdef USE_SCTP
+		/* start the data if the SCTP login acknowledgement does not arrive */
+		if (c->sctp_dry_wait)
+			sctp_dry_wait_expire(self, c);
+#endif
+
 		/* Is it time for keepalive? Also send a keepalive if clock jumped backwards. */
 		if ((c->keepalive <= tick)
 		    || (c->keepalive > tick + keepalive_interval)) {
 			int flushlevel = c->obuf_flushsize;
-			c->keepalive = tick + keepalive_interval;
-
-			len = len0 + sprintf(s, "%s\r\n", c->addr_loc);
-
 			c->obuf_flushsize = 0;
-			/* Write out immediately */
-			rc = c->write(self, c, buf, len);
-			if (rc < -2) continue; // destroyed
+			c->keepalive = tick + keepalive_interval;
+			
+			if (c->flags & CLFLAGS_IS2) {
+				if (c->is2_obuf_packets)
+					if (is2_obuf_flush(self, c) < -2)
+						continue;
+				if (is2_out_ping(self, c) < -2)
+					continue; // destroyed
+			} else {
+				len = len0 + sprintf(s, "%s\r\n", c->addr_loc);
+				
+				/* Write out immediately */
+				rc = c->write(self, c, buf, len);
+				if (rc < -2) continue; // destroyed
+			}
 			c->obuf_flushsize = flushlevel;
 		} else {
 			/* just fush if there was anything to write */
+			if (c->is2_obuf_packets)
+				if (is2_obuf_flush(self, c) < -2)
+					continue; // destroyed
 			if (c->ai_protocol == IPPROTO_TCP || c->ai_protocol == IPPROTO_SCTP) {
 				rc = c->write(self, c, buf, 0);
 				if (rc < -2) continue; // destroyed..
@@ -1743,11 +2134,18 @@ static void send_keepalives(struct worker_t *self)
 			continue;
 		}
 		
-		/* Adjust buffering, try not to jump back and forth between buffered and unbuffered.
-		 * Please note that the we always flush the buffer at the end of a round if the
-		 * client socket is writable (OS buffer not full), so we don't really wait for
-		 * obuf_flushsize to be reached. Buffering will just make a couple of packets sent
-		 * go in the same write().
+		/* TCP and TLS clients are always buffered: their output is flushed at the
+		 * end of every round of the worker, so that what a round produces for a client
+		 * goes out in one write(), and obuf_flushsize is only reached within a round.
+		 */
+		if (c->ai_protocol != IPPROTO_SCTP)
+			continue;
+		
+		/* SCTP: every write is a message, so only buffer at high rates.
+		 * Adjust buffering, try not to jump back and forth between buffered and unbuffered.
+		 * Please note that the we always flush the buffer at the end of a round,
+		 * so we don't really wait for obuf_flushsize to be reached. Buffering will just
+		 * make a couple of packets sent go in the same message.
 		 */
 		if (c->obuf_writes > obuf_writes_threshold) {
 			// Lots and lots of writes, switch to buffering...
@@ -1808,12 +2206,20 @@ void worker_thread(struct worker_t *self)
 		/* if we have new stuff in the global packet buffer, process it */
 		if (*self->pbuf_global_prevp || *self->pbuf_global_dupe_prevp)
 			process_outgoing(self);
+		/* send what the round left in the output buffers of the clients */
+		worker_flush_pending(self);
 
 		t2 = tick;
 
 		// TODO: calculate different delay based on outgoing lag ?
 		/* poll for incoming traffic */
-		xpoll(&self->xp, 30); // was 200, but gave too big latency
+#ifdef USE_SSL
+		/* do not wait if TLS clients have data left to read in OpenSSL's buffers */
+		xpoll(&self->xp, self->tls_read_pending ? 0 : 30); // was 200, but gave too big latency
+		ssl_read_pending(self);
+#else
+		xpoll(&self->xp, 30);
+#endif
 		
 		/* if we have stuff in the local queue, try to flush it and make
 		 * it available to the dupecheck thread
@@ -2007,6 +2413,8 @@ struct worker_t *worker_alloc(void)
 void worker_free_buffers(struct worker_t *self)
 {
 	struct pbuf_t *p, *pn;
+	
+	is2_corepeer_hmac_free(self);
 	
 	/* clean up thread-local pbuf pools */
 	for (p = self->pbuf_free_small; p; p = pn) {
@@ -2238,6 +2646,38 @@ static struct cJSON *worker_client_json(struct client_t *c, int liveup_info)
 	if (c->ai_protocol == IPPROTO_SCTP)
 		cJSON_AddStringToObject(jc, "proto", "sctp");
 	
+	/* IS2 clients and uplinks, and UDP peers which have switched to IS2 */
+	if ((c->flags & CLFLAGS_IS2) || c->corepeer_is2) {
+		cJSON_AddStringToObject(jc, "link", "is2");
+		cJSON_AddNumberToObject(jc, "is2_frames_rx", c->localaccount.is2_rx_frames);
+		cJSON_AddNumberToObject(jc, "is2_frames_lost", c->localaccount.is2_lost_frames);
+		cJSON_AddNumberToObject(jc, "is2_frames_rejected", c->localaccount.is2_rejected_frames);
+		
+		double rtt_avg, rtt_max;
+		time_t rtt_period;
+		int rtt_samples = is2_ping_rtt_stats(c, &rtt_avg, &rtt_max, &rtt_period);
+		if (rtt_samples > 0) {
+			cJSON_AddNumberToObject(jc, "rtt_avg", rtt_avg * 1000.0);
+			cJSON_AddNumberToObject(jc, "rtt_max", rtt_max * 1000.0);
+			cJSON_AddNumberToObject(jc, "rtt_samples", rtt_samples);
+			cJSON_AddNumberToObject(jc, "rtt_period", rtt_period);
+		}
+		
+		/* the frame loss of a UDP peer link: the totals above, and the
+		 * recent figure over the last few minutes */
+		if (c->state == CSTATE_COREPEER) {
+			long long loss_rx, loss_lost;
+			time_t loss_period;
+			cJSON_AddNumberToObject(jc, "is2_frames_dupe", c->corepeer_is2_dupe_frames);
+			cJSON_AddNumberToObject(jc, "is2_frames_late", c->corepeer_is2_late_frames);
+			if (is2_corepeer_loss_stats(c, &loss_rx, &loss_lost, &loss_period) > 0) {
+				cJSON_AddNumberToObject(jc, "is2_frames_rx_recent", loss_rx);
+				cJSON_AddNumberToObject(jc, "is2_frames_lost_recent", loss_lost);
+				cJSON_AddNumberToObject(jc, "is2_frames_recent_period", loss_period);
+			}
+		}
+	}
+
 #ifdef USE_SSL
 	if (c->cert_subject[0])
 		cJSON_AddStringToObject(jc, "cert_subject", c->cert_subject);

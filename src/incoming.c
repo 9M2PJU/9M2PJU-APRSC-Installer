@@ -41,9 +41,12 @@
 #include "cellmalloc.h"
 #include "messaging.h"
 #include "dupecheck.h"
+#include "aprsis2.h"
+#include "aprsis2plain.h"
 
-/* When adding labels here, remember to add the description strings in
- * web/aprsc.js rx_err_strings, and worker.h constants
+/* When adding labels here, remember to add the INERR_ constant in worker.h
+ * (and update INERR_MIN), and the RXERR_<label> description strings in
+ * web/aprsc.js and every web/strings-*.json file.
  */
 const char *inerr_labels[] = {
 	"unknown",
@@ -82,7 +85,11 @@ const char *inerr_labels[] = {
 	"disallow_srccall",
 	"disallow_dx",
 	"disallow_msg_dst",
-	"disallow_igatecall"
+	"disallow_igatecall",
+	"inv_crlf",
+	"is2_too_old",
+	"is2_too_new",
+	"q_qac_path_not_tcpip"
 };
 
 #define incoming_strerror(i) ((i <= 0 && i >= INERR_MIN) ? inerr_labels[i * -1] : inerr_labels[0])
@@ -109,6 +116,22 @@ cellarena_t *pbuf_cells_large;
 
 int pbuf_cells_kb = 2048; /* 2M bunches is faster for system than 16M ! */
 
+/* Block limits of the three pbuf arenas. The arenas never shrink, so these
+ * bound the memory a packet flood can take: 160 + 160 + 64 blocks of 2 MB is
+ * 768 MB, and with the 256 MB dupecheck arena the traffic-related memory
+ * is capped at 1 GB. With the 20-second pbuf_global_expiration the small
+ * arena holds about 30k packets per second, the medium one 27k and the
+ * large one 7k before packets are dropped as INERR_OUT_OF_PBUFS. APRS
+ * traffic is about 65% small packets and 35% medium, OGN traffic almost
+ * entirely medium, so small and medium get equal shares, and either kind
+ * of server runs out of dupecheck records before it runs out of pbufs.
+ * The large class gets more room than its share since floods of
+ * maximum-length packets are the likely case.
+ */
+#define PBUF_CELLBLOCKS_SMALL	160	/* 320 MB */
+#define PBUF_CELLBLOCKS_MEDIUM	160	/* 320 MB */
+#define PBUF_CELLBLOCKS_LARGE	 64	/* 128 MB */
+
 /*
  *	Get a buffer for a packet
  *
@@ -122,15 +145,18 @@ void pbuf_init(void)
 	pbuf_cells_small  = cellinit( "pbuf small",
 				      sizeof(struct pbuf_t) + PACKETLEN_MAX_SMALL,
 				      __alignof__(struct pbuf_t), CELLMALLOC_POLICY_FIFO,
-				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */ );
+				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */,
+				      PBUF_CELLBLOCKS_SMALL );
 	pbuf_cells_medium = cellinit( "pbuf medium",
 				      sizeof(struct pbuf_t) + PACKETLEN_MAX_MEDIUM,
 				      __alignof__(struct pbuf_t), CELLMALLOC_POLICY_FIFO,
-				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */ );
+				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */,
+				      PBUF_CELLBLOCKS_MEDIUM );
 	pbuf_cells_large  = cellinit( "pbuf large",
 				      sizeof(struct pbuf_t) + PACKETLEN_MAX_LARGE,
 				      __alignof__(struct pbuf_t), CELLMALLOC_POLICY_FIFO,
-				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */ );
+				      pbuf_cells_kb /* n kB at the time */, 0 /* minfree */,
+				      PBUF_CELLBLOCKS_LARGE );
 #endif
 }
 
@@ -448,14 +474,19 @@ static char *memcasestr(char *needle, char *haystack, char *haystack_end)
 	char *match_start = NULL;
 	
 	while (hp < haystack_end) {
-		if (toupper(*hp) == toupper(*np)) {
+		if (toupper((unsigned char)*hp) == toupper((unsigned char)*np)) {
 			/* matching... is this the start of a new match? */
 			if (match_start == NULL)
 				match_start = hp;
 			/* increase needle pointer, so we'll check the next char */
 			np++;
 		} else {
-			/* not matching... clear state */
+			/* not matching... clear state. A match may still start
+			 * within the failed one ("ffilter"), so go on from the
+			 * character after its start.
+			 */
+			if (match_start)
+				hp = match_start;
 			match_start = NULL;
 			np = needle;
 		}
@@ -505,7 +536,7 @@ int check_invalid_src_dst(const char *call, int len)
 	/* go through callsign body */
 	while (i < len && call[i] != '-') {
 		/* alphanumeric */
-		if (!isalnum(call[i]))
+		if (!isalnum((unsigned char)call[i]))
 			return -1;
 		
 		i++;
@@ -534,7 +565,7 @@ int check_invalid_src_dst(const char *call, int len)
 	*/
 	
 	while (i < len) {
-		if (!isalnum(call[i]))
+		if (!isalnum((unsigned char)call[i]))
 			return -1;
 		i++;
 	}
@@ -616,7 +647,7 @@ static int check_invalid_path_callsign(const char *call, int len, int after_q)
 	/* go through callsign body */
 	while (i < len && call[i] != '-') {
 		/* alphanumeric */
-		if (!isalnum(call[i]))
+		if (!isalnum((unsigned char)call[i]))
 			return -1;
 		
 		i++;
@@ -638,7 +669,7 @@ static int check_invalid_path_callsign(const char *call, int len, int after_q)
 		return -1;
 	
 	while (i < len) {
-		if (!isalnum(call[i]))
+		if (!isalnum((unsigned char)call[i]))
 			return -1;
 		i++;
 	}
@@ -768,12 +799,80 @@ static void client_loc_update(struct client_t *c, struct pbuf_t *pb)
 	c->loc_known = 1;
 }
 
+static int incoming_quirks(char *s, int len, char *quirked)
+{
+	/* rewritten packet */
+	char *np = quirked;
+	
+	// Easy pointer for comparing against far end..
+	char *packet_end = s + len;
+	
+	/* trim spaces and NULs from beginning */
+	char *p = s;
+	
+	while (p < packet_end && (*p == ' ' || *p == 0))
+		p++;
+	
+	if (p == packet_end)
+		return INERR_EMPTY;
+	
+	/* copy srccall, look for the '>' */
+	while (p < packet_end && *p != '>' && *p != ' ')
+		*np++ = *p++;
+	
+	/* skip spaces in end of srccall */
+	while (p < packet_end && *p == ' ')
+		p++;
+	
+	if (p == packet_end || *p != '>')
+		return INERR_NO_DST;
+	
+	/* copy path, removing trailing spaces from callsigns */
+	while (p < packet_end && *p != ':') {
+		/* copy path element */
+		while (p < packet_end && *p != ',' && *p != ':' && *p != ' ')
+			*np++ = *p++;
+		
+		/* if we found spaces, scan over them */
+		while (p < packet_end && *p == ' ')
+			p++;
+		
+		/* if the element ends with a comma, fine */
+		if (p < packet_end && *p == ',') {
+			*np++ = *p++;
+			continue;
+		}
+		
+		/* end of path? fine */
+		if (p < packet_end && *p == ':')
+			continue;
+		
+		/* not fine. */
+		return INERR_INV_PATH_CALL;
+	}
+	
+	/* copy rest of packet */
+	while (p < packet_end)
+		*(np++) = *(p++);
+	
+	*np = 0;
+	if (np - quirked != len) {
+		hlog_packet(LOG_DEBUG, s, len, "borrked packet: ");
+		hlog_packet(LOG_DEBUG, quirked, np - quirked, "quirked packet: ");
+	}
+	
+	// return length
+	return np - quirked;
+}
+
 /*
  *	Parse an incoming packet.
  *
  *	Returns -1 if the packet is pathologically invalid on APRS-IS
  *	and can be discarded, 0 if it is correct for APRS-IS and will be
  *	forwarded, 1 if it was successfully parsed by the APRS parser.
+ *	Returns INCOMING_CLIENT_CLOSED if the client was closed and freed
+ *	while replying to it.
  *
  *	This function also allocates the pbuf structure for the new packet
  *	and forwards it to the dupecheck thread.
@@ -783,7 +882,7 @@ static void client_loc_update(struct client_t *c, struct pbuf_t *pb)
 // + the length of the IPv6 qAI appended address and our callsign
 #define PATH_APPEND_LEN 600
 
-int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
+int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len, Aprsis2__ISPacket* is2_packet)
 {
 	struct pbuf_t *pb;
 	char *src_end; /* pointer to the > after srccall */
@@ -812,68 +911,10 @@ int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
 	 * the packet with extra spaces removed from packets
 	 */
 	if (c->quirks_mode) {
-		/* rewritten packet */
-		char *np = quirked;
-		
-		// Easy pointer for comparing against far end..
-		packet_end = s + len;
-		
-		/* trim spaces and NULs from beginning */
-		p = s;
-		
-		while (p < packet_end && (*p == ' ' || *p == 0))
-			p++;
-		
-		if (p == packet_end)
-			return INERR_EMPTY;
-		
-		/* copy srccall, look for the '>' */
-		while (p < packet_end && *p != '>' && *p != ' ')
-			*np++ = *p++;
-		
-		/* skip spaces in end of srccall */
-		while (*p == ' ' && p < packet_end)
-			p++;
-		
-		if (*p != '>')
-			return INERR_NO_DST;
-		
-		/* copy path, removing trailing spaces from callsigns */
-		while (p < packet_end && *p != ':') {
-			/* copy path element */
-			while (p < packet_end && *p != ',' && *p != ':' && *p != ' ')
-				*np++ = *p++;
-			
-			/* if we found spaces, scan over them */
-			while (p < packet_end && *p == ' ')
-				p++;
-			
-			/* if the element ends with a comma, fine */
-			if (p < packet_end && *p == ',') {
-				*np++ = *p++;
-				continue;
-			}
-			
-			/* end of path? fine */
-			if (*p == ':')
-				continue;
-			
-			/* not fine. */
-			return INERR_INV_PATH_CALL;
-		}
-		
-		/* copy rest of packet */
-		while (p < packet_end)
-			*(np++) = *(p++);
-		
-		*np = 0;
-		if (np - quirked != len) {
-			hlog_packet(LOG_DEBUG, s, len, "borrked packet: ");
-			hlog_packet(LOG_DEBUG, quirked, np - quirked, "quirked packet: ");
-		}
-		
+		len = incoming_quirks(s, len, quirked);
+		if (len <= 0)
+			return len;
 		s = quirked;
-		len = np - quirked;
 	}
 	
 	/* check for minimum length of packet */
@@ -1016,7 +1057,7 @@ int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
 	pb->t = tick;
 	
 	/* classify the packet as coming from an uplink or client */
-	if (c->state == CSTATE_COREPEER || (c->flags & CLFLAGS_UPLINKPORT)) {
+	if (client_is_server_link(c)) {
 		pb->flags |= F_FROM_UPSTR;
 	} else if (c->flags & CLFLAGS_DUPEFEED) {
 		/* we ignore packets from duplicate feeds */
@@ -1067,7 +1108,8 @@ int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
 		/* If this ever happened, it'd be bad: we didn't find an
 		 * existing Q construct and we didn't pick one to insert.
 		 */
-		hlog(LOG_INFO, "%s/%s: q construct bug: did not find a good construct or produce a new one for:\n%s\n", c->addr_rem, c->username, s);
+		/* the packet is not NUL-terminated */
+		hlog_packet(LOG_INFO, s, len, "%s/%s: q construct bug: did not find a good construct or produce a new one for: ", c->addr_rem, c->username);
 		rc = INERR_Q_BUG;
 		goto free_pb_ret;
 	}
@@ -1116,7 +1158,29 @@ int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
 			goto free_pb_ret;
 		}
 		
-		rc = incoming_server_message(self, c, pb);
+		/* A message inside a 3rd-party packet is not from the local client */
+		if (pb->packettype & T_3RDPARTY) {
+			hlog(LOG_DEBUG, "3rd-party message to SERVER from %.*s, dropping", pb->srcname_len, pb->srcname);
+			goto free_pb_ret;
+		}
+		
+		/* A packet submitted over UDP or HTTP comes in with a
+		 * pseudoclient, which has no connection to reply on.
+		 */
+		if (!c->write) {
+			hlog(LOG_DEBUG, "message to SERVER from %.*s without a connection to reply on, dropping", pb->srcname_len, pb->srcname);
+			goto free_pb_ret;
+		}
+		
+		/* A reply which could not be written (output buffer full,
+		 * write error) has closed and freed the client. The write
+		 * error codes overlap the INERR_* ones, so tell the caller
+		 * with a code of its own.
+		 */
+		if (incoming_server_message(self, c, pb) < -2)
+			rc = INCOMING_CLIENT_CLOSED;
+		else
+			rc = 0;
 		goto free_pb_ret;
 	}
 	
@@ -1155,6 +1219,8 @@ int incoming_parse(struct worker_t *self, struct client_t *c, char *s, int len)
 	
 	/* Filter preprocessing before sending this to dupefilter.. */
 	filter_preprocess_dupefilter(pb);
+
+	is2_pbuf_init_packet(pb, c, is2_packet, &c->is2_input_template);
 	
 	/* If the packet came in on a filtered port, mark the station as
 	 * heard on this port, so that messages can be routed to it.
@@ -1201,24 +1267,96 @@ int incoming_handler(struct worker_t *self, struct client_t *c, int l4proto, cha
 	if (*s == '#') {
 		hlog_packet(LOG_DEBUG, s, len, "%s/%s: #-in: ", c->addr_rem, c->username);
 		if (l4proto != IPPROTO_UDP && (c->flags & CLFLAGS_USERFILTEROK)) {
+#ifdef USE_IS2
+			/* IS2 metadata in plaintext key-value format, checked before
+			 * the filter commands so that a key or value containing
+			 * "filter" is not taken for one
+			 */
+			if (len >= 10 && memcmp(s, "#is2-meta ", 10) == 0) {
+				return is2_plain_metadata(self, c, s+10, len-10);
+			}
+#endif
 			/* filter adjunct commands ? */
 			char *filtercmd = memcasestr("filter", s, s + len);
 			if (filtercmd)
 				return filter_commands(self, c, 0, filtercmd, len - (filtercmd - s));
-			
 		}
 		
 		return 0;
 	}
-	
+
 	/* parse and process the packet */
-	e = incoming_parse(self, c, s, len);
+	e = incoming_parse(self, c, s, len, NULL);
+	if (e == INCOMING_CLIENT_CLOSED)
+		return e;
+
+	/* only use the received plain metadata for the immediately next packet */
+	is2_plain_metadata_reset(c);
 
 in_drop:
 	if (e < 0) {
 		/* failed parsing */
 		hlog_packet(LOG_DEBUG, s, len, "%s/%s: Dropped packet (%d: %s) len %d: ",
 			c->addr_rem, c->username, e, incoming_strerror(e), len);
+	}
+	
+	/* Account the one incoming packet.
+	 * Incoming bytes were already accounted earlier.
+	 */
+	clientaccount_add_rx(c, l4proto, 0, 1, (e < 0) ? e : 0, 0);
+	
+	return 0;
+}
+
+/*
+ *	Handler called once for each input APRS-IS2 packet.
+ */
+
+int is2_incoming_handler(struct worker_t *self, struct client_t *c, int l4proto, Aprsis2__ISPacket *is2_packet)
+{
+	int e;
+	
+	/* Make sure it looks somewhat like an APRS-IS packet... len is without CRLF.
+	 * Do not do PACKETLEN_MIN test here, since it would drop the 'filter'
+	 * commands.
+	 */
+	if (is2_packet->is_packet_data.len > PACKETLEN_MAX-2) {
+		e = INERR_LONG_PACKET;
+		goto in_drop;
+	}
+
+	/* The packet data is a byte string which may contain anything. A CR or
+	 * LF in it would split the packet in two lines when it is forwarded on
+	 * a plaintext link, and the second line would bypass all validation.
+	 */
+	if (memchr(is2_packet->is_packet_data.data, '\r', is2_packet->is_packet_data.len)
+	    || memchr(is2_packet->is_packet_data.data, '\n', is2_packet->is_packet_data.len)) {
+		e = INERR_INV_CRLF;
+		goto in_drop;
+	}
+
+#ifdef USE_IS2
+	/* A packet which has been in the network too long, or which comes
+	 * from the future, may be dropped by its received_time stamp.
+	 */
+	if (is2_packet->received_time) {
+		e = is2_received_age_check(c, is2_packet->received_time);
+		if (e < 0)
+			goto in_drop;
+	}
+#endif
+
+	/* parse and process the packet */
+	e = incoming_parse(self, c, (char *)is2_packet->is_packet_data.data, is2_packet->is_packet_data.len, is2_packet);
+	if (e == INCOMING_CLIENT_CLOSED)
+		return e;
+
+in_drop:
+	if (e < 0) {
+		/* failed parsing */
+		hlog_packet(LOG_DEBUG, (char *)is2_packet->is_packet_data.data, is2_packet->is_packet_data.len,
+			"%s/%s: IS2 Dropped packet (%d: %s) len %zu: ",
+			c->addr_rem, c->username, e, incoming_strerror(e), is2_packet->is_packet_data.len);
 	}
 	
 	/* Account the one incoming packet.

@@ -39,7 +39,7 @@
 
 <div class="row" ng-if="status.alarms" ng-cloak>
  <div class="col-md-12 col-sm-12" ng-repeat="alarm in status.alarms">
- <h4 class="text-danger"><span class="glyphicon glyphicon-exclamation-sign"></span> {{ 'ALARM_' + alarm.err | translate }}</h4>
+ <h4 class="text-danger"><span class="glyphicon glyphicon-exclamation-sign"></span> {{ 'ALARM_' + alarm.err | translate:alarm }}</h4>
  </div>
  </div>
 
@@ -122,7 +122,7 @@
 <table class='table table-hover table-condensed table-striped'>
 <tr><th ng-repeat="k in setup.cols_listener">{{ 'TH_' + k | translate }}</th></tr>
 <tr ng-repeat="l in status.listeners">
-  <td>{{ l.proto }}</td>
+  <td>{{ l.proto }} <span ng-show="l.is2">is2</span><span ng-show="l.is2_upgrade">+is2</span></td>
   <td>{{ l.addr }}</td>
   <td>{{ l.name }}</td>
   <td>{{ l.clients }}</td>
@@ -153,10 +153,10 @@
 <tr ng-repeat="c in status.uplinks">
   <td class='username'>{{ c.username }}</td>
   <td><a ng-href="{{ server_status_href(c) }}">{{ c.addr_rem }}</a></td>
-  <td>{{ c.mode }} <span ng-show="c.proto == 'sctp'">SCTP</span></td>
-  <td>{{ c.t_connect | datetime }}</td>
-  <td>{{ c.since_connect | duration }}</td>
-  <td>{{ c.since_last_read | duration }}</td>
+  <td>{{ c.mode }} <span ng-show="c.proto == 'sctp'">SCTP</span> <span ng-show="c.link == 'is2'">is2</span></td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.t_connect | datetime }}</td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.since_connect | duration }}</td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.since_last_read | duration }}</td>
   <td>{{ c.app_name }} {{ c.app_version }}</td>
   <td>{{ c.pkts_tx }}</td>
   <td ng-class='pkts_rx_class(c)' ng-click='pkts_rx_dialog(c)'>{{ c.pkts_rx }}/{{ c.pkts_dup }}/{{ c.pkts_ign }}</td>
@@ -182,10 +182,12 @@
   </tr>
 <tr ng-repeat="c in status.peers | orderBy : peers_sort.column : peers_sort.descending">
   <td class='username'>{{ c.username }}</td>
-  <td><a ng-href="{{ server_status_href(c) }}">{{ c.addr_rem }}</a></td>
-  <td>{{ c.since_last_read | duration }}</td>
+  <td><a ng-href="{{ server_status_href(c) }}">{{ c.addr_rem }}</a> <span ng-show="c.link == 'is2'">is2</span></td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.since_last_read | duration }}</td>
   <td>{{ c.pkts_tx }}</td>
   <td ng-class='pkts_rx_class(c)' ng-click='pkts_rx_dialog(c)'>{{ c.pkts_rx }}/{{ c.pkts_dup }}/{{ c.pkts_ign }}</td>
+  <td class='link' ng-click='timing_dialog(c)' ng-show="c.is2_loss != null">{{ loss_pct(c.is2_frames_lost_recent, c.is2_frames_rx_recent) }} / {{ loss_pct(c.is2_frames_lost, c.is2_frames_rx) }}</td>
+  <td ng-show="c.is2_loss == null"></td>
   <td>{{ c.bytes_tx }}</td>
   <td>{{ c.bytes_rx }}</td>
   <td><span ng-show='status.tick_dif'>{{ (c.bytes_tx - status_prev.peers_id[c.id].bytes_tx) / status.tick_dif | ratestr }}
@@ -213,13 +215,14 @@
       <span ng-show="!linkable(c)">{{ c.addr_rem }}</span>
       <span ng-show="c.udp_downstream">+UDP</span>
       <span ng-show="c.proto == 'sctp'">SCTP</span>
+      <span ng-show="c.link == 'is2'">is2</span>
       </td>
   <td><span ng-show='c.verified == 0' class='red'>No</span>
       <span ng-show='c.verified == 1'>Yes</span>
       <span ng-show='c.verified == 3' class='link' ng-click='client_cert_dialog(c)'>Cert</span>
       </td>
-  <td>{{ c.since_connect | duration }}</td>
-  <td>{{ c.since_last_read | duration }}</td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.since_connect | duration }}</td>
+  <td class='link' ng-click='timing_dialog(c)'>{{ c.since_last_read | duration }}</td>
   <td>{{ c.app_name }} {{ c.app_version }}</td>
   <td>{{ c.pkts_tx }}</td>
   <td ng-class='pkts_rx_class(c)' ng-click='pkts_rx_dialog(c)'>{{ c.pkts_rx }}/{{ c.pkts_dup }}/{{ c.pkts_ign }}</td>
@@ -271,6 +274,27 @@
 	<p>{{'RXERR_DIALOG_MESSAGE' | translate:sel_c }}</p>
 	<p>
 	<span ng-repeat='i in sel_c.rx_errs track by $index' ng-show='i > 0'>{{ 'RXERR_' + status.rx_errs[$index] | translate }}: {{ i }}<br></span>
+	</p>
+</script>
+
+<script type="text/ng-template" id="timing_dialog">
+	<p><strong>{{ 'TIMING_DIALOG_TITLE' | translate:sel_c }}</strong></p>
+	<p>
+	<strong>{{ 'TIMING_CONNECTED' | translate }}</strong> {{ sel_c.t_connect | datetime }}<br>
+	<strong>{{ 'TIMING_UP' | translate }}</strong> {{ sel_c.since_connect | duration }}<br>
+	<strong>{{ 'TIMING_LAST_IN' | translate }}</strong> {{ sel_c.since_last_read | duration }} {{ 'TIMING_AGO' | translate }}
+	</p>
+	<p ng-show="sel_c.rtt_avg != null">
+	<strong>{{ 'TIMING_RTT' | translate }}</strong><br>
+	{{ sel_c.rtt_avg | number:1 }} {{ 'TIMING_RTT_AVG' | translate }}<br>
+	{{ sel_c.rtt_max | number:1 }} {{ 'TIMING_RTT_MAX' | translate }}<br>
+	{{ 'TIMING_RTT_WINDOW' | translate:sel_rtt }}
+	</p>
+	<p ng-show="sel_loss">
+	<strong>{{ 'TIMING_LOSS' | translate }}</strong><br>
+	{{ 'TIMING_LOSS_RECENT' | translate:sel_loss.recent }}<br>
+	{{ 'TIMING_LOSS_TOTAL' | translate:sel_loss.total }}<br>
+	{{ 'TIMING_LOSS_OTHER' | translate:sel_loss.other }}
 	</p>
 </script>
 

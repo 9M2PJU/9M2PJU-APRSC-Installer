@@ -550,6 +550,7 @@ int ssl_create_connection(struct ssl_t *ssl, struct client_t *c, int i_am_client
 	struct ssl_connection_t  *sc;
 	
 	sc = hmalloc(sizeof(*sc));
+	memset(sc, 0, sizeof(*sc));
 	sc->connection = SSL_new(ssl->ctx);
 	
 	if (sc->connection == NULL) {
@@ -597,6 +598,10 @@ void ssl_free_connection(struct client_t *c)
 int ssl_cert_callsign_match(const char *subj_call, const char *username)
 {
 	if (subj_call == NULL || username == NULL)
+		return 0;
+	
+	/* an empty callsign would match a username which is only an SSID */
+	if (*subj_call == 0)
 		return 0;
 	
 	while (*username != '-' && *username != 0 && *subj_call != 0) {
@@ -652,12 +657,14 @@ int ssl_validate_peer_cert_phase2(struct client_t *c)
 	int ret = -1;
 	X509 *cert;
 	X509_NAME *sname, *iname;
-	char *subject, *issuer;
+	char *subject = NULL;
+	char *issuer = NULL;
 	char *subj_cn = NULL;
 	char *subj_call = NULL;
 	int nid, idx;
 	X509_NAME_ENTRY *entry;
 	ASN1_STRING *edata;
+	int subj_call_len = -1;
 	
 	cert = SSL_get_peer_certificate(c->ssl_con->connection);
 	
@@ -693,7 +700,7 @@ int ssl_validate_peer_cert_phase2(struct client_t *c)
 	if (entry != NULL) {
 		edata = X509_NAME_ENTRY_get_data(entry);
 		if (edata != NULL)
-			ASN1_STRING_to_UTF8((unsigned char **)&subj_call, edata);
+			subj_call_len = ASN1_STRING_to_UTF8((unsigned char **)&subj_call, edata);
 	}
 	
 	/* find CN of subject */
@@ -709,8 +716,18 @@ int ssl_validate_peer_cert_phase2(struct client_t *c)
 		}
 	}
 	
-	if (!subj_call) {
+	if (!subj_call || subj_call_len < 0) {
 		hlog(LOG_DEBUG, "%s/%s: peer certificate callsign conversion failed: %s", c->addr_rem, c->username, subject);
+		ret = SSL_VALIDATE_CERT_NO_CALLSIGN;
+		goto fail;
+	}
+	
+	/* The callsign is compared as a C string. One with a NUL in it
+	 * would be compared up to the NUL only: "N0CALL\0whatever" is
+	 * not a certificate of N0CALL.
+	 */
+	if (strlen(subj_call) != subj_call_len) {
+		hlog(LOG_WARNING, "%s/%s: peer certificate callsign has a NUL byte in it: %s", c->addr_rem, c->username, subject);
 		ret = SSL_VALIDATE_CERT_NO_CALLSIGN;
 		goto fail;
 	}
@@ -722,22 +739,27 @@ int ssl_validate_peer_cert_phase2(struct client_t *c)
 	
 	/* find issuer */
 	iname = X509_get_issuer_name(cert);
-	issuer = iname ? X509_NAME_oneline(iname, NULL, 0) : "(none)";
+	if (iname)
+		issuer = X509_NAME_oneline(iname, NULL, 0);
 	
 	ret = 0;
 	hlog(LOG_INFO, "%s/%s: Peer validated using TLS certificate: subject '%s' callsign '%s' CN '%s' issuer '%s'",
-		c->addr_rem, c->username, subject, subj_call, (subj_cn) ? subj_cn : "(none)", issuer);
+		c->addr_rem, c->username, subject, subj_call, (subj_cn) ? subj_cn : "(none)", (issuer) ? issuer : "(none)");
 	
 	/* store copies of cert subject and issuer */
 	strncpy(c->cert_subject, subject, sizeof(c->cert_subject));
 	c->cert_subject[sizeof(c->cert_subject)-1] = 0;
-	strncpy(c->cert_issuer, issuer, sizeof(c->cert_issuer));
+	strncpy(c->cert_issuer, (issuer) ? issuer : "(none)", sizeof(c->cert_issuer));
 	c->cert_issuer[sizeof(c->cert_issuer)-1] = 0;
 	
 fail:	
 	/* free up whatever we allocated */
 	X509_free(cert);
 	
+	if (subject)
+		OPENSSL_free(subject);
+	if (issuer)
+		OPENSSL_free(issuer);
 	if (subj_call)
 		OPENSSL_free(subj_call);
 	if (subj_cn)
@@ -758,6 +780,9 @@ int ssl_write(struct worker_t *self, struct client_t *c)
 	int to_write;
 	
 	to_write = c->obuf_end - c->obuf_start;
+	
+	/* this is the flush the client may have been waiting for */
+	client_flush_pending_remove(c);
 	
 	//hlog(LOG_DEBUG, "ssl_write fd %d of %d bytes", c->fd, to_write);
 	ssl_clear_error();
@@ -852,23 +877,63 @@ int ssl_writable(struct worker_t *self, struct client_t *c)
 	return ssl_write(self, c);
 }
 
+/* How many times ssl_readable() calls SSL_read() for one client before
+ * it lets the worker go on with its other clients. A client sending
+ * faster than its packets are processed keeps OpenSSL's buffer filled,
+ * and would hold the worker in the read loop for as long as it does.
+ * Small records of a packet each are the usual case, so this is in the
+ * range of what a plaintext client gets to pass in with one read.
+ */
+#define SSL_READ_ROUNDS 64
+
 int ssl_readable(struct worker_t *self, struct client_t *c)
 {
 	int r;
 	int sslerr, err;
+	int rounds = 0;
+	
+	c->ssl_con->read_pending = 0;
 	
 	//hlog(LOG_DEBUG, "ssl_readable fd %d", c->fd);
 	
-	ssl_clear_error();
-	
-	r = SSL_read(c->ssl_con->connection, c->ibuf + c->ibuf_end, c->ibuf_size - c->ibuf_end - 1);
-	
-	if (r > 0) {
+	/* OpenSSL reads ahead from the socket, so a single read may pick up
+	 * several TLS records (a client sending a burst of packets, one
+	 * record each, which arrive in one TCP segment), but SSL_read()
+	 * returns the contents of one record at most. Keep reading as long
+	 * as OpenSSL has buffered data: the socket is empty by then, so
+	 * poll() would not report it as readable again until the client
+	 * sends something more, and the rest of the burst would wait in
+	 * OpenSSL's buffer until then. The same goes for the rest of a
+	 * record which did not fit in the input buffer.
+	 */
+	do {
+		ssl_clear_error();
+		
+		r = SSL_read(c->ssl_con->connection, c->ibuf + c->ibuf_end, c->ibuf_size - c->ibuf_end - 1);
+		
+		if (r <= 0)
+			break;
+		
 		/* we got some data... process */
 		//hlog(LOG_DEBUG, "SSL_read fd %d returned %d bytes of data", c->fd, r);
 		
-		/* TODO: whatever the client_readable does */
-		return client_postread(self, c, r);
+		/* NOTE: this can close and free the client, returning -1 */
+		if (client_postread(self, c, r) < 0)
+			return -1;
+		
+		if (!SSL_has_pending(c->ssl_con->connection))
+			return 0;
+	} while (++rounds < SSL_READ_ROUNDS);
+	
+	if (r > 0) {
+		/* Out of rounds with data still buffered in OpenSSL. The
+		 * socket may well be empty, so poll() can not be relied on
+		 * to get us back here: ask the worker to call again on its
+		 * next round.
+		 */
+		c->ssl_con->read_pending = 1;
+		self->tls_read_pending = 1;
+		return 0;
 	}
 	
 	sslerr = SSL_get_error(c->ssl_con->connection, r);
@@ -886,8 +951,10 @@ int ssl_readable(struct worker_t *self, struct client_t *c)
 	}
 	
 	if (sslerr == SSL_ERROR_WANT_WRITE) {
-		hlog(LOG_INFO, "ssl_readable fd %d: SSL_read wants to write (peer starts TLS renegotiation?), calling ssl_write", c->fd);
-		return ssl_write(self, c);
+		hlog(LOG_INFO, "ssl_readable fd %d: SSL_read wants to write (peer starts TLS renegotiation?), calling ssl_writable", c->fd);
+		/* not ssl_write: there may be nothing in the output buffer, and
+		 * SSL_write does not appreciate writing a 0-length buffer */
+		return ssl_writable(self, c);
 	}
 	
 	c->ssl_con->no_wait_shutdown = 1;
@@ -911,6 +978,28 @@ int ssl_readable(struct worker_t *self, struct client_t *c)
 	
 	client_close(self, c, err);
 	return -1;
+}
+
+/*
+ *	Go on reading from the clients which ran out of read rounds in
+ *	ssl_readable() with data left in OpenSSL's buffer. Called by the
+ *	worker on every round, after polling.
+ */
+
+void ssl_read_pending(struct worker_t *self)
+{
+	struct client_t *c, *cnext;
+	
+	if (!self->tls_read_pending)
+		return;
+	self->tls_read_pending = 0;
+	
+	for (c = self->clients; (c); c = cnext) {
+		// the read may destroy the client
+		cnext = c->next;
+		if (c->ssl_con && c->ssl_con->read_pending)
+			ssl_readable(self, c);
+	}
 }
 
 

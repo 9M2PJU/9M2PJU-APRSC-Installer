@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <grp.h>
 #include <time.h>
 #include <sys/time.h>
 #ifdef __linux__ /* Very Linux-specific code.. */
@@ -48,6 +49,7 @@
 
 #include "dupecheck.h"
 #include "filter.h"
+#include "aprsis2.h"
 #include "historydb.h"
 #include "client_heard.h"
 #include "keyhash.h"
@@ -62,6 +64,7 @@ struct itimerval itv; // Linux profiling timer does not pass over to pthreads..
 int shutting_down;		// are we shutting down now?
 int reopen_logs;		// should we reopen log files now?
 int reconfiguring;		// should we reconfigure now?
+static int reconfigure_deferred;	// the deferral has been logged
 int fileno_limit = -1;
 int dbdump_at_exit;
 int quit_after_config;
@@ -365,6 +368,22 @@ static void find_uid(const char *uid_s)
 	}
 }
 
+/* Set the supplementary groups to those of the target user, dropping the
+ * ones of root, which setuid() does not touch. Done right after the user
+ * lookup, before the chroot, while the group database can still be read.
+ * Needs root, and root is the only case where there is anything to drop.
+ */
+static void set_groups(void)
+{
+	if (getuid() != 0 && geteuid() != 0)
+		return;
+	
+	if (initgroups(pwbuf.pw_name, pwbuf.pw_gid)) {
+		fprintf(stderr, "aprsc: Failed to set supplementary groups of user %s: %s\n", pwbuf.pw_name, strerror(errno));
+		exit(1);
+	}
+}
+
 /* set effective UID, for startup time */
 static void set_euid(void)
 {
@@ -567,7 +586,7 @@ static void generate_instance_id(void)
 	if (fd >= 0) {
 		l = read(fd, &seed, sizeof(seed));
 		if (l != sizeof(seed)) {
-			hlog(LOG_ERR, "read(/dev/urandom, %lu) for seed failed: %s", sizeof(seed), strerror(errno));
+			hlog(LOG_ERR, "read(/dev/urandom, %zu) for seed failed: %s", sizeof(seed), strerror(errno));
 			close(fd);
 			fd = -1;
 		}
@@ -914,9 +933,11 @@ int main(int argc, char **argv)
 	/* command line */
 	parse_cmdline(argc, argv);
 	
-	/* if setuid is needed, find the user UID */
-	if (setuid_s)
+	/* if setuid is needed, find the user UID and set its groups */
+	if (setuid_s) {
 		find_uid(setuid_s);
+		set_groups();
+	}
 	
 	/* fork a daemon */
 	if (fork_a_daemon) {
@@ -949,6 +970,7 @@ int main(int argc, char **argv)
 	 * need a copy of the shared libs within the chroot dir
 	 */
 	generate_instance_id();
+	urandom_init(); /* kept open for random tokens needed after the chroot */
 	version_report("startup");
 	
 	/* do a chroot if required */
@@ -985,6 +1007,13 @@ int main(int argc, char **argv)
 	int orig_log_dest = log_dest;
 	log_dest |= L_STDERR;
 	
+#ifdef USE_IS2
+	if (is2_wire_selfcheck()) {
+		hlog(LOG_CRIT, "IS2 wire format self-check failed, refusing to start.");
+		exit(1);
+	}
+#endif
+
 	if (read_config()) {
 		hlog(LOG_CRIT, "Initial configuration failed.");
 		exit(1);
@@ -1052,6 +1081,10 @@ int main(int argc, char **argv)
 	 */
 	if (have_low_ports)
 		hlog(LOG_INFO, "POSIX capabilities available: can bind low ports"); 
+	
+#ifdef USE_IS2
+	is2_corepeer_hmac_log();
+#endif
 	
 	hlog(LOG_INFO, "After configuration FileLimit is %d, MaxClients is %d, xpoll using %s",
 		fileno_limit, maxclients, xpoll_implementation);
@@ -1123,14 +1156,51 @@ int main(int argc, char **argv)
 		}
 		
 		
+		/* A listener which could not be bound is tried again after a
+		 * while. The accept thread asks for the retry, and the main
+		 * thread starts it, as it starts every reconfiguration of the
+		 * accept thread: the check below then knows that the accept
+		 * thread is walking the listener configuration lists, and a
+		 * reload does not free them meanwhile. */
+		if (accept_reconfigure_after_tick != 0 && accept_reconfigure_after_tick <= tick
+		    && !accept_reconfiguring && accept_config_applied == accept_reconfigure_generation) {
+			hlog(LOG_INFO, "Trying to reconfigure listeners due to a previous failure");
+			accept_reconfigure_after_tick = 0;
+			accept_reconfigure_generation++;
+			__sync_synchronize();
+			accept_reconfiguring = 1;
+		}
+		
 		if (reconfiguring) {
-			reconfiguring = 0;
-			if (read_config()) {
-				hlog(LOG_ERR, "New configuration was not successfully read.");
+			/* The accept and http threads walk the listener, peer
+			 * and http configuration lists when they apply a
+			 * configuration, and read_config() frees those lists.
+			 * The uplink thread takes the new uplink config from
+			 * uplink_config_install, and read_config() discards
+			 * the new one if the previous is still waiting there.
+			 * A reload which comes while the previous one is still
+			 * being applied waits for the next round of this loop. */
+			if (accept_reconfiguring || http_reconfiguring
+			    || accept_config_applied != accept_reconfigure_generation
+			    || http_config_applied != config_generation
+			    || uplink_config_install) {
+				if (!reconfigure_deferred)
+					hlog(LOG_INFO, "Reconfiguration deferred: the previous configuration is still being applied");
+				reconfigure_deferred = 1;
 			} else {
-				hlog(LOG_INFO, "New configuration read successfully. Applying....");
-				accept_reconfiguring = 1;
-				http_reconfiguring = 1;
+				reconfiguring = 0;
+				reconfigure_deferred = 0;
+				__sync_synchronize();
+				if (read_config()) {
+					hlog(LOG_ERR, "New configuration was not successfully read.");
+				} else {
+					hlog(LOG_INFO, "New configuration read successfully. Applying....");
+					config_generation++;
+					accept_reconfigure_generation++;
+					__sync_synchronize();
+					accept_reconfiguring = 1;
+					http_reconfiguring = 1;
+				}
 			}
 		}
 		

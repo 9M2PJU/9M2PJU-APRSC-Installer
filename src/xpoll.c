@@ -46,7 +46,7 @@ void xpoll_init(void) {
 				  __alignof__(struct xpoll_fd_t),
 				  CELLMALLOC_POLICY_FIFO,
 				  128 /* 128 kB */,
-				  0 /* minfree */ );
+				  0 /* minfree */, 0 /* default block limit */ );
 #endif
 }
 
@@ -64,7 +64,7 @@ struct xpoll_t *xpoll_initialize(struct xpoll_t *xp, void *tp, int (*handler) (s
 		return NULL;
 	}
 	
-	if (fcntl(xp->epollfd, F_SETFL, FD_CLOEXEC) == -1) {
+	if (fcntl(xp->epollfd, F_SETFD, FD_CLOEXEC) == -1) {
 		hlog(LOG_ERR, "xpoll: fnctl FD_CLOEXEC on epollfd failed: %s", strerror(errno));
 	}
 #else
@@ -131,6 +131,15 @@ struct xpoll_fd_t *xpoll_add(struct xpoll_t *xp, int fd, void *p)
 	xfd->ev.data.ptr = xfd;
 	if (epoll_ctl(xp->epollfd, EPOLL_CTL_ADD, fd, &xfd->ev) == -1) {
 		hlog(LOG_ERR, "xpoll: epoll_ctl EPOL_CTL_ADD %d failed: %s", fd, strerror(errno));
+		/* take it off the list, where it is the first one */
+		xp->fds = xfd->next;
+		if (xfd->next)
+			xfd->next->prevp = &xp->fds;
+#ifndef _FOR_VALGRIND_
+		cellfree( xpoll_fd_pool, xfd );
+#else
+		hfree(xfd);
+#endif
 		return NULL;
 	}
 #else
@@ -204,6 +213,10 @@ int xpoll_remove(struct xpoll_t *xp, struct xpoll_fd_t *xfd)
 void xpoll_outgoing(struct xpoll_t *xp, struct xpoll_fd_t *xfd, int have_outgoing)
 {
 #ifdef XP_USE_EPOLL
+	/* callers ask for the state they need without knowing the current
+	 * one: skip the system call when nothing changes */
+	if (((xfd->ev.events & EPOLLOUT) != 0) == (have_outgoing != 0))
+		return;
 	if (have_outgoing) {
 		xfd->ev.events |= EPOLLOUT;
 	} else {
