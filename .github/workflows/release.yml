@@ -145,8 +145,8 @@ jobs:
               sed -i "/^BuildRequires: systemd$/a\\BuildRequires: gcc make autoconf automake libtool\\nBuildRequires: libevent-devel openssl-devel libcap-devel zlib-devel\\n%{?fedora:BuildRequires: lksctp-tools-devel}\\n%{?rhel:BuildRequires: lksctp-tools-devel}" aprsc.spec
               # Fork: disable IS2 at runtime so the .rpm matches the
               # container image (protobuf-c-devel is still a build dep).
-              sed -i 's|^\./configure --sbindir=|./configure --disable-is2 --sbindir=|' aprsc.spec
-              grep -n 'disable-is2' aprsc.spec
+              sed -i "s|^\./configure --sbindir=|./configure --disable-is2 --sbindir=|" aprsc.spec
+              grep -n "disable-is2" aprsc.spec
               # Set up rpmbuild tree.
               mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
               cp aprsc-'"$VERSION"'.tar.gz rpmbuild/SOURCES/
