@@ -83,7 +83,8 @@ This fork adds the following on top of upstream `hessu/aprsc`:
 | **One-liner installer** | `tools/install.sh` auto-detects OS/arch and installs a binary package or builds from source. `tools/install-docker.sh` does the same for container deployments. |
 | **AUR packages** | `aprsc-9m2pju-git` and `aprsc-9m2pju-bin` published on the AUR. |
 | **Snap** | `snap/snapcraft.yaml` ships aprsc under strict confinement with `layout:` remapping of `/opt/aprsc/*`. |
-| **Fork identification** | Version string customized to `aprsc 2.1.21-9M2PJU` via `src/version_branch.h` for easy identification in CLI, login banners, and status pages. |
+| **Fork identification** | Version string customized to `aprsc 3.0.2-9M2PJU` via `src/version_branch.h` for easy identification in CLI, login banners, and status pages. |
+| **IS2 disabled by default** | Upstream 3.0.0 added IS2, its inter-server protocol. The fork builds every artifact with `--disable-is2`, which keeps behaviour identical to 2.1.x and avoids a protobuf-c build dependency. See [AGENTS-9M2PJU.md](AGENTS-9M2PJU.md) to turn it on. |
 | **Documentation refresh** | Tested-platforms list updated, CentOS → Fedora, macOS version mislabel fixed, one-liner install section added. |
 | **Sync-safe fork** | Only `README.md` and `doc/*.md` are modified upstream files; all other fork additions are new files that cannot conflict. The RPM spec is patched at build time via `sed`. |
 
@@ -233,8 +234,8 @@ Both registries carry the same tags. Docker Hub is shown below; replace
 |-----|---------|
 | `docker.io/9m2pju/aprsc:latest` | Latest release (on `v*` tags) |
 | `docker.io/9m2pju/aprsc:main` | Latest push to `main` branch |
-| `docker.io/9m2pju/aprsc:2.1.21` | Specific version (on `v2.1.21` tag) |
-| `docker.io/9m2pju/aprsc:2.1.21-9M2PJU` | Specific fork version |
+| `docker.io/9m2pju/aprsc:3.0.2` | Specific version (on `v3.0.2` tag) |
+| `docker.io/9m2pju/aprsc:3.0.2-9M2PJU` | Specific fork version |
 
 Multi-arch: `linux/amd64` + `linux/arm64`. Image size ~83MB.
 
@@ -279,7 +280,7 @@ and published to GHCR for both `amd64` and `arm64`.
 
 The [Packaging workflow](.github/workflows/release.yml) produces the
 following artifacts on every push to `main` and on pull requests. Pushing
-a `v*` tag (e.g. `v2.1.21`) publishes a
+a `v*` tag (e.g. `v3.0.2`) publishes a
 [GitHub Release](../../releases) with all packages attached.
 
 | Format | Targets | Architectures |

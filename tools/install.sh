@@ -223,7 +223,9 @@ install_source() {
 	esac
 
 	# Configure, build, install.
-	./configure
+	# --disable-is2 keeps parity with the published container images and
+	# avoids a protobuf-c build dependency (see AGENTS-9M2PJU.md).
+	./configure --disable-is2
 	${MAKE:-make} -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
 	${MAKE:-make} install
 

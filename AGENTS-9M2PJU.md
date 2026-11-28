@@ -45,7 +45,7 @@ with no log output, check that MagicBadness is commented out.
 
 - Docker Hub: `docker.io/9m2pju/aprsc` (primary, used by installer)
 - GHCR: `ghcr.io/9m2pju/aprsc` (mirror)
-- Tags: `:latest`, `:main`, `:2.1.21`, `:2.1.21-9M2PJU`
+- Tags: `:latest`, `:main`, `:3.0.2`, `:3.0.2-9M2PJU`
 - Multi-arch: `linux/amd64` + `linux/arm64`
 - CI secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (set in repo)
 
@@ -61,7 +61,7 @@ cannot run FreeBSD Docker images — containers share the host kernel.
 ## Version string
 
 `src/version_branch.h` sets `VERSION_BRANCH` to `"9M2PJU"`, producing
-the version string `aprsc 2.1.21-9M2PJU` in CLI output, login banners,
+the version string `aprsc 3.0.2-9M2PJU` in CLI output, login banners,
 and the HTTP status page.
 
 ## CI workflows
@@ -78,4 +78,27 @@ git push origin v<version>-9M2PJU
 ```
 
 This triggers both the release workflow (packages) and the docker
-workflow (container images). Current latest tag: `v2.1.21-9M2PJU`.
+workflow (container images). Current latest tag: `v3.0.2`.
+
+## Upstream base and IS2
+
+This fork tracks upstream `main`, currently at **aprsc 3.0.2**. The merge
+base of the previous sync was `v2.1.21`; the upgrade merged 391 upstream
+commits, including IS2, SCTP, the cellmalloc/historydb caps and the
+3.0.1/3.0.2 security hardening.
+
+IS2 (upstream's inter-server protocol, default since 3.0.0) is deliberately
+**disabled in every fork build artifact**:
+
+- `Dockerfile`, `Dockerfile.freebsd`, `tools/install.sh`, `snap/snapcraft.yaml`
+  pass `--disable-is2`
+- `.github/workflows/release.yml` passes it for the `.deb` and patches it
+  into the generated `.rpm` spec
+
+Reasons: it needs `libprotobuf-c` to build, and there is no second aprsc to
+peer with, so it would only add CPU on small hosts.
+
+To enable it: drop the flag from the build path you use, install
+`libprotobuf-c-dev` + `protobuf-c-compiler` (builder stage for Docker,
+`protobuf-c-devel` + `protobuf-c` for RPM, `libprotobuf-c-dev` for deb),
+rebuild, then configure `IS2Port`/`PeerGroupKey*` per `doc/IS2.md`.

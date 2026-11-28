@@ -58,7 +58,9 @@ jobs:
                 lsb-release libevent-dev libssl-dev libcap-dev \
                 zlib1g-dev libsctp-dev
               cd src
-              ./configure
+              # Fork: build without IS2 so the .deb matches the container
+              # image and needs no protobuf-c (see AGENTS-9M2PJU.md).
+              ./configure --disable-is2
               make make-deb
             '
 
@@ -138,6 +140,10 @@ jobs:
               # done here at build time so that src/rpm/aprsc.spec.in
               # stays identical to upstream and wont conflict on sync.
               sed -i "/^BuildRequires: systemd$/a\\BuildRequires: gcc make autoconf automake libtool\\nBuildRequires: libevent-devel openssl-devel libcap-devel zlib-devel\\n%{?fedora:BuildRequires: lksctp-tools-devel}\\n%{?rhel:BuildRequires: lksctp-tools-devel}" aprsc.spec
+              # Fork: build without IS2 so the .rpm matches the container
+              # image and needs no protobuf-c (see AGENTS-9M2PJU.md).
+              sed -i 's|^\./configure --sbindir=|./configure --disable-is2 --sbindir=|' aprsc.spec
+              grep -n 'disable-is2' aprsc.spec
               # Set up rpmbuild tree.
               mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
               cp aprsc-'"$VERSION"'.tar.gz rpmbuild/SOURCES/

@@ -19,8 +19,14 @@ WORKDIR /src
 COPY . /src/
 
 # Build aprsc. The install tree lands under /out/opt/aprsc.
+#
+# --disable-is2: IS2 is upstream's new inter-server protocol and is enabled
+# by default since 3.0.0. The fork ships it disabled because it needs
+# libprotobuf-c at build time and buys nothing until a second aprsc peers
+# with us. To enable it, drop the flag and add libprotobuf-c-dev +
+# protobuf-c-compiler to the builder packages below.
 RUN cd src \
-    && ./configure \
+    && ./configure --disable-is2 \
     && make -j"$(nproc)" \
     && make DESTDIR=/out install
 

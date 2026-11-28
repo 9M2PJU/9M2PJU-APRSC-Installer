@@ -84,6 +84,7 @@ parts:
       set -e
       cd src
       ./configure \
+        --disable-is2 \
         --sbindir=/opt/aprsc/sbin \
         --sysconfdir=/opt/aprsc/etc \
         --localstatedir=/opt/aprsc \
